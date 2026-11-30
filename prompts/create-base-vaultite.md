@@ -1,5 +1,5 @@
-Create an empty Vaultite story Base for Maistro over the local Vaultite MCP
-connection. Use the available tools and their actual schemas.
+Create an empty Vaultite story Base for Maistro through the configured Vaultite
+MCP connection. Use the available tools and their actual schemas.
 
 Ask for the Base name and its parent folder. Check the exact `.base` path and
 same-named story folder before writing. Use a new path if either already contains

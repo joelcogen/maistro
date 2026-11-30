@@ -339,13 +339,15 @@ starting the service; remote access is checked during operation.
 
 ### Vaultite projects
 
-Enable Vaultite database views and set up the local `vau` command. Verify
-that `vau query` sees the intended vault from the same account that runs
-Maistro. If the local server needs an explicit address, set `VAULTITE_URL` in the
-MCP entry's environment or Maistro's user-service environment. Vaultite must be
-running while Maistro polls.
+Enable Vaultite database views. Maistro supports a Vaultite streamable HTTP MCP
+endpoint or the local `vau` command. For HTTP, set `url` in the MCP entry and
+configure any required authentication there. For local stdio, verify that
+`vau query` sees the intended vault from the account that runs Maistro. If the
+local command needs an explicit address, set `VAULTITE_URL` in the MCP entry's
+environment or Maistro's user-service environment. Vaultite must be available
+while Maistro polls.
 
-For Codex, add this entry to `agents.codex_home/config.toml`.
+For Codex with local stdio, add this entry to `agents.codex_home/config.toml`.
 
 ```toml
 [mcp_servers.vaultite]

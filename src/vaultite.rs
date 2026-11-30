@@ -13,20 +13,47 @@ use std::{collections::HashSet, ops::Range, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub fn validate_connection(config: &toml::Value) -> Result<()> {
+    if let Some(url) = config.get("url") {
+        let url = reqwest::Url::parse(url.as_str().context("invalid Vaultite MCP URL")?)
+            .context("invalid Vaultite MCP URL")?;
+        ensure!(
+            config.get("command").is_none()
+                && matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some(),
+            "Vaultite streamable HTTP MCP requires an HTTP(S) URL and no command"
+        );
+        return Ok(());
+    }
     ensure!(
-        config.get("url").is_none()
-            && config
-                .get("command")
-                .and_then(toml::Value::as_str)
-                .and_then(|cmd| Path::new(cmd).file_name())
-                .is_some_and(|name| name == "vau")
+        config
+            .get("command")
+            .and_then(toml::Value::as_str)
+            .and_then(|cmd| Path::new(cmd).file_name())
+            .is_some_and(|name| name == "vau")
             && config
                 .get("args")
                 .and_then(toml::Value::as_array)
                 .is_some_and(|args| args.len() == 1 && args[0].as_str() == Some("mcp")),
-        "Vaultite requires a local stdio MCP connection with command vau and args [\"mcp\"]"
+        "Vaultite requires streamable HTTP or a stdio connection with command vau and args [\"mcp\"]"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::validate_connection;
+
+    #[test]
+    fn vaultite_accepts_streamable_http_and_local_stdio() {
+        for config in [
+            "url = 'https://vaultite.example/api/mcp'",
+            "command = '/usr/bin/vau'\nargs = ['mcp']",
+        ] {
+            validate_connection(&toml::from_str(config).unwrap()).unwrap();
+        }
+        let mixed = "url = 'https://vaultite.example/api/mcp'\ncommand = 'vau'\nargs = ['mcp']";
+        assert!(validate_connection(&toml::from_str(mixed).unwrap()).is_err());
+    }
 }
 
 const COMMENTS: &str = "## Comments";

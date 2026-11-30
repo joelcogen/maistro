@@ -31,7 +31,7 @@ impl Client {
             config,
             "Vaultite",
             &["query", "read", "edit_file"],
-            "configure local vau mcp with database views enabled",
+            "configure a Vaultite MCP connection with database views enabled",
         )
         .await
     }

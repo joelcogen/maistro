@@ -308,9 +308,10 @@ bounded by `coordinator_timeout_seconds`, with a 60-second limit per MCP read.
 
 ## Vaultite polling and consistency
 
-Maistro reads the exact `.base` path through local `vau mcp` and queries its
-same-named folder for story notes. Changes to status or to the body of a Ready
-or In Progress note wake the project. Maistro validates note IDs and complete
+Maistro reads the exact `.base` path through the configured Vaultite MCP
+connection and queries its same-named folder for story notes. Changes to
+status or to the body of a Ready or In Progress note wake the project.
+Maistro validates note IDs and complete
 query and file pages. The first In Progress story is the recovery candidate.
 The Base's `story_order`, then path, breaks ties among equally eligible Ready stories.
 Rust handles empty queues,
