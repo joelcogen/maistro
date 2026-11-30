@@ -12,9 +12,9 @@ Custom names must be valid Git branch names distinct from `base_branch`. See
 [project modes](README.md#project-modes) for the default delivery in each mode.
 
 PR mode defaults to the stable branch `maistro/<project>/<story-id>`. Both modes
-use `AppFlowy story: <story-id>` or `Shortcut story: <numeric-id>` commit/PR
-markers to recover interrupted work. The repository, remote and PR target come
-from project configuration.
+use a `<source> story: <story-id>` marker in commits and PRs to recover
+interrupted work. The source is AppFlowy, Shortcut, or Vaultite. The repository,
+remote and PR target come from project configuration.
 
 PR overrides need a named remote, `gh`, a token that can create PRs, and the
 Review status. A PR override moves the story to Blocked if the project is
@@ -77,12 +77,11 @@ network with noninteractive permissions and full filesystem access.
 
 ## Coordinator and worker access
 
-The coordinator loads the source connections named by projects in its pass and
-allows their listed read, status, and comment tools. It writes AppFlowy results
-with `appflowy_rows(command=update_cells)` and
-`appflowy_update(command=append_comment)`, and Shortcut results with
-`update_story` and `create_story_comment`. Prompts specify which commands are
-allowed within those tools and set the scope of the work.
+Each source uses the configured MCP connection. The coordinator uses scoped
+AppFlowy or Shortcut tools for status and comment writes. For Vaultite, Rust
+supplies a Kanban snapshot for story selection and uses the local MCP connection
+to apply and verify updates. Rust keeps the Vaultite connection and its file
+tools outside agent invocations.
 
 ## Status page and counts
 
@@ -218,8 +217,8 @@ numeric public ID to identify it across restarts.
   and reuse completed work.
 - Moving an active story out of In Progress stops its worker when the coordinator
   observes the change. Files, commits, PRs and the user-selected status are
-  preserved. Archiving a Shortcut story also stops its worker, even when
-  Cancelled is disabled. Requirement edits take effect on the next assignment.
+  preserved. Archiving a Shortcut or Vaultite story also stops its
+  worker, even when Cancelled is disabled. Requirement edits take effect on the next assignment.
 - Worker failures or unresolved obstacles become Blocked with an explanation.
   Resolve the obstacle and move the story to Ready to retry.
 - Completed results remain in memory and occupy the project until the coordinator
@@ -253,10 +252,11 @@ The coordinator reads fresh data, checks active-story statuses, authorizes work,
 writes results and decides cancellation. Cancellation usually takes up to one
 polling interval plus a complete board read and coordinator decision. Busy passes,
 large boards, inconsistent reads, failures and timeouts can extend that delay.
-Pollers run independently across projects. Cancellation detection pauses during an
-AppFlowy outage. A push underway may finish before cancellation is observed.
+Pollers run independently across projects. Cancellation detection pauses while a
+story source is unavailable. A push underway may finish before cancellation is
+observed.
 
-### Polling contract and consistency
+### AppFlowy polling and consistency
 
 Boards resolve by unique view name/ID (`appflowy_page`) or view ID in an AppFlowy
 URL. Use a URL or ID for ambiguous names. Each project keeps a SHA-256 fingerprint,
@@ -305,3 +305,19 @@ and edits reverted between observations can escape detection. Ongoing edits may
 defer acceptance until a stable read. Rejections preserve the last valid
 fingerprint and dirty state. Retries wait the configured interval. Polls are
 bounded by `coordinator_timeout_seconds`, with a 60-second limit per MCP read.
+
+## Vaultite polling and consistency
+
+Maistro reads the exact `.base` path through local `vau mcp` and queries its
+same-named folder for story notes. Changes to status or to the body of a Ready
+or In Progress note wake the project. Maistro validates note IDs and complete
+query and file pages. The first In Progress story is the recovery candidate.
+The Base's `story_order`, then path, breaks ties among equally eligible Ready stories.
+Rust handles empty queues,
+active status checks, and completed results without a model call for that project.
+
+Before applying a proposed claim or blocker, Rust rechecks the Base snapshot.
+Result delivery re-reads the note's status and respects human status changes
+or archiving. A guarded edit updates the note's `status` and appends the result
+under `## Comments` together. Rust reads back the note and uses a completion
+marker to deduplicate retries. See the [Vaultite story template](README.md#vaultite-story-template).
