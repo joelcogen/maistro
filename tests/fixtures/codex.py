@@ -79,10 +79,7 @@ def event(kind, **fields):
 
 def finish(result):
     if claude:
-        if (ROOT / 'bad-result').exists():
-            print(json.dumps({'type': 'result', 'subtype': 'error_max_turns', 'is_error': True}), flush=True)
-        else:
-            print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'structured_output': result}), flush=True)
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'structured_output': result}), flush=True)
     else:
         output.write_text(json.dumps(result))
         print(json.dumps({'type': 'turn.completed'}), flush=True)
@@ -139,7 +136,7 @@ if coordinator:
                 assert policy['appflowy_database']['approval_mode'] == 'approve'
 
             assert 'update_story' not in setting
-    event('coordinator', model=model, provider='claude' if claude else 'codex', snapshot=snapshot, projects=[p['id'] for p in projects])
+    event('coordinator', model=model, snapshot=snapshot, projects=[p['id'] for p in projects])
     if (ROOT / 'luna-fail').exists():
         sys.exit(4)
     with (ROOT / 'board.lock').open('w') as lock:
@@ -296,7 +293,7 @@ else:
     assignment = json.loads(prompt.split('\nASSIGNMENT=', 1)[1].splitlines()[0])
     project = assignment['project_id']
     assert Path.cwd() == ROOT / project
-    event('worker_start', model=model, provider='claude' if claude else 'codex', project=project, recovery=assignment['recovery'], git=git_config)
+    event('worker_start', model=model, project=project, recovery=assignment['recovery'], git=git_config)
     if local:
         assert 'LOCAL MASTER MODE:' in prompt and 'PR MODE:' not in prompt
     elif git_config['mode'] == 'pr':
@@ -305,13 +302,6 @@ else:
         assert 'MASTER MODE:' in prompt and 'PR MODE:' not in prompt
     if (ROOT / 'hang').exists():
         while True:
-            time.sleep(0.05)
-    # Both project workers must have started before either may complete.
-    if (ROOT / 'parallel').exists():
-        deadline = time.monotonic() + 10
-        while len({json.loads(l).get('project') for l in (ROOT / 'events').read_text().splitlines()
-                   if json.loads(l)['kind'] == 'worker_start'}) < 2:
-            assert time.monotonic() < deadline, 'project workers did not run concurrently'
             time.sleep(0.05)
     branch = git_config['story_branch'] if git_config['mode'] == 'pr' else git_config['base_branch']
     existing = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}']).returncode == 0

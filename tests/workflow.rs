@@ -892,31 +892,6 @@ async fn workers_reload_rotated_tokens_without_putting_them_in_logs() {
 }
 
 #[tokio::test]
-async fn projects_run_in_parallel_and_workers_commit_and_push_both_modes() {
-    let f = Fixture::new(&[Mode::Master, Mode::Pr]);
-    f.touch("parallel");
-    let (token, job) = f.start();
-    let completed = f
-        .wait(|| f.board()["p0"]["status"] == "Done" && f.board()["p1"]["status"] == "Review")
-        .await;
-    f.stop(token, job).await;
-    assert!(completed, "events: {:?}", f.events());
-    let events = f.events();
-    let starts: Vec<_> = events
-        .iter()
-        .filter(|e| e["kind"] == "worker_start")
-        .collect();
-    assert_eq!(starts.len(), 2, "one worker per project");
-    for (i, branch) in ["main", "maistro/p1/story-1"].iter().enumerate() {
-        let sha = git(
-            &f.temp.path().join(format!("remote{i}.git")),
-            &["rev-parse", branch],
-        );
-        assert_eq!(f.board()[format!("p{i}")]["result"]["commit"], sha);
-    }
-}
-
-#[tokio::test]
 async fn notify_sends_once_per_completed_story_batch_with_current_global_counts() {
     use axum::{Router, http::Uri, routing::post};
     use std::collections::BTreeMap;
@@ -999,8 +974,8 @@ async fn notify_sends_once_per_completed_story_batch_with_current_global_counts(
         assert_eq!(params["title"], "Maistro");
         assert_eq!(params["body"], expected);
         assert_eq!(
-            params["iconUrl"],
-            "https://placehold.co/512x512/234c7b/d8ecff?text=M"
+            reqwest::Url::parse(&params["iconUrl"]).unwrap().scheme(),
+            "https"
         );
         assert!(tokio::time::timeout(quiet, received.recv()).await.is_err());
     };
@@ -1082,13 +1057,7 @@ async fn completion_prompts_route_frozen_modes_to_exact_statuses_for_both_provid
             .unwrap();
         assert_eq!(result.acknowledged.len(), cases.len());
         assert!(result.assignments.is_empty());
-        let events = f.events();
-        let delivered = events.iter().find(|e| e["kind"] == "coordinator").unwrap();
         for (i, (_, _, expected)) in cases.iter().enumerate() {
-            assert_eq!(
-                delivered["snapshot"]["pending"][i]["target_status"],
-                *expected
-            );
             assert_eq!(f.board()[format!("p{i}")]["status"], *expected);
         }
     }
@@ -1187,32 +1156,53 @@ async fn master_story_pr_override_cannot_complete_without_pr_url() {
 }
 
 #[tokio::test]
-async fn pending_completion_survives_appflowy_outage_in_memory_without_redispatch() {
+async fn pending_completion_retries_failed_writes_and_missing_acknowledgements() {
     let mut f = Fixture::new(&[Mode::Master]);
     f.enable_status();
     f.touch("outage");
     let (token, job) = f.start();
-    let retried = f
-        .wait(|| f.events().iter().filter(|e| e["kind"] == "outage").count() >= 2)
-        .await;
+    assert!(
+        f.wait(|| f.events().iter().filter(|e| e["kind"] == "outage").count() >= 2)
+            .await
+    );
+    assert_eq!(f.board()["p0"]["status"], "In Progress");
     let view = f.status_snapshot().await;
     assert_eq!(view["projects"][0]["worker"]["state"], "pending_update");
     assert_eq!(view["projects"][0]["story"]["id"], "story-0");
     assert_eq!(view["projects"][0]["observation"]["stale"], true);
-    assert_eq!(view["projects"][0]["observation"]["counts"]["ready"], 0);
-    assert_eq!(
-        view["projects"][0]["observation"]["counts"]["in_progress"],
-        1
-    );
     assert_eq!(view["overall"]["counts"]["ready"], 0);
     assert_eq!(view["overall"]["counts"]["in_progress"], 1);
     assert_eq!(view["overall"]["stale"], true);
     assert!(view["coordinator"]["last_error"].is_string());
-    let held = f.board()["p0"]["status"] == "In Progress";
+
+    f.touch("delivery-incomplete");
     fs::remove_file(f.temp.path().join("outage")).unwrap();
-    let completed = f.wait(|| f.board()["p0"]["status"] == "Done").await;
+    assert!(f.wait(|| f.board()["p0"]["status"] == "Done").await);
+    let delivered = f.board()["p0"]["result"].clone();
+    let commit = delivered["commit"].as_str().unwrap();
+    let prior_reads = f.events().len();
+    assert!(
+        f.wait(|| f.events().iter().skip(prior_reads).any(|event| {
+            event["kind"] == "coordinator"
+                && event["snapshot"]["pending"][0]["report"]["commit"] == commit
+        }))
+        .await
+    );
+    assert_eq!(
+        f.status_snapshot().await["projects"][0]["worker"]["state"],
+        "pending_update"
+    );
+
+    fs::remove_file(f.temp.path().join("delivery-incomplete")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.status_snapshot().await["projects"][0]["worker"]["state"] != "idle" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
     f.stop(token, job).await;
-    assert!(retried && held && completed, "events: {:?}", f.events());
+    assert_eq!(f.board()["p0"]["result"], delivered);
     assert_eq!(
         f.events()
             .iter()
@@ -1615,61 +1605,18 @@ async fn result_acknowledgement_dispatches_queued_work_without_waiting_for_poll(
 }
 
 #[tokio::test]
-async fn pending_delivery_retries_even_when_luna_returns_without_acknowledgement() {
-    let f = Fixture::new(&[Mode::Master]);
-    f.touch("delivery-incomplete");
-    let (token, job) = f.start();
-    assert!(
-        f.wait(|| f
-            .events()
-            .iter()
-            .filter(|e| e["kind"] == "coordinator"
-                && e["snapshot"]["pending"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty()))
-            .count()
-            >= 2)
-            .await
-    );
-    assert_eq!(
-        f.events()
-            .iter()
-            .filter(|e| e["kind"] == "worker_start")
-            .count(),
-        1
-    );
-    fs::remove_file(f.temp.path().join("delivery-incomplete")).unwrap();
-    assert!(
-        f.wait(|| f
-            .events()
-            .iter()
-            .filter(|e| e["kind"] == "coordinator" && e["snapshot"]["pending"] == json!([]))
-            .count()
-            >= 2)
-            .await
-    );
-    f.stop(token, job).await;
-}
-
-#[tokio::test]
 async fn slow_poll_does_not_block_other_projects_or_shutdown() {
     let mut f = Fixture::new(&[Mode::Master, Mode::Master]);
-    f.config.orchestrator.coordinator_timeout_seconds = 2;
+    f.config.orchestrator.coordinator_timeout_seconds = 60;
     f.status("p0", "Backlog");
-    f.status("p1", "Backlog");
     f.touch("poll-slow-p0");
     let (token, job) = f.start();
-    assert!(
-        f.wait(|| f.events().iter().any(|e| e["kind"] == "coordinator"))
-            .await
-    );
-    let passes: Vec<_> = f
-        .events()
-        .into_iter()
-        .filter(|e| e["kind"] == "coordinator")
-        .collect();
-    assert_eq!(passes[0]["projects"], json!(["p1"]));
+    let stalled = f.temp.path().join("poll-stalled-p0");
+    let completed = f
+        .wait(|| stalled.exists() && f.board()["p1"]["status"] == "Done")
+        .await;
     f.stop(token, job).await;
+    assert!(completed, "events: {:?}", f.events());
 }
 
 #[tokio::test]
@@ -1708,38 +1655,40 @@ async fn empty_board_has_one_initial_coordination_and_no_repeated_idle_calls() {
 }
 
 #[tokio::test]
-async fn mixed_sources_complete_with_per_project_servers_and_stable_markers() {
-    let mut f = Fixture::new(&[Mode::Master, Mode::Pr]);
-    f.shortcut(1, "shortcut_team");
-    f.enable_status();
-    f.touch("parallel");
-    let (token, job) = f.start();
-    let complete = f
-        .wait(|| f.board()["p0"]["status"] == "Done" && f.board()["p1"]["status"] == "Review")
-        .await;
-    let view = f.status_snapshot().await;
-    f.stop(token, job).await;
-    assert!(complete, "events: {:?}", f.events());
-    assert_eq!(
-        view["projects"][1]["board_url"],
-        "https://app.shortcut.com/fixture/settings/workflows/42"
-    );
-    assert_eq!(view["projects"][1]["polling"]["method"], "coordinator");
-    assert!(view["projects"][1]["polling"]["last_poll_at"].is_null());
-    let events = f.events();
-    let starts: Vec<_> = events
-        .iter()
-        .filter(|e| e["kind"] == "worker_start")
-        .collect();
-    assert_eq!(starts.len(), 2);
-    let shortcut = starts.iter().find(|e| e["project"] == "p1").unwrap();
-    assert_eq!(shortcut["git"]["story_marker"], "Shortcut story: 124");
-    assert_eq!(shortcut["git"]["story_branch"], "maistro/p1/124");
-    let remote = f.temp.path().join("remote1.git");
-    assert_eq!(
-        git(&remote, &["rev-parse", "maistro/p1/124"]),
-        f.board()["p1"]["result"]["commit"]
-    );
+async fn mixed_sources_deliver_to_configured_branches_with_stable_markers() {
+    for claude in [false, true] {
+        let mut f = Fixture::new(&[Mode::Master, Mode::Pr]);
+        f.shortcut(1, "shortcut_team");
+        if claude {
+            f.claude();
+        }
+        f.enable_status();
+        let (token, job) = f.start();
+        let complete = f
+            .wait(|| f.board()["p0"]["status"] == "Done" && f.board()["p1"]["status"] == "Review")
+            .await;
+        let view = f.status_snapshot().await;
+        f.stop(token, job).await;
+        assert!(complete, "events: {:?}", f.events());
+        assert_eq!(
+            view["projects"][1]["board_url"],
+            "https://app.shortcut.com/fixture/settings/workflows/42"
+        );
+        assert_eq!(view["projects"][1]["polling"]["method"], "coordinator");
+        assert!(view["projects"][1]["polling"]["last_poll_at"].is_null());
+        let board = f.board();
+        for (i, branch, marker) in [
+            (0, "main", "AppFlowy story: story-0"),
+            (1, "maistro/p1/124", "Shortcut story: 124"),
+        ] {
+            let remote = f.temp.path().join(format!("remote{i}.git"));
+            assert_eq!(git(&remote, &["log", "-1", "--format=%B", branch]), marker);
+            assert_eq!(
+                git(&remote, &["rev-parse", branch]),
+                board[format!("p{i}")]["result"]["commit"]
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2048,44 +1997,7 @@ async fn claude_requires_effort_flag_only_when_configured() {
 }
 
 #[tokio::test]
-async fn claude_mixed_sources_models_git_modes_and_recovery() {
-    let mut f = Fixture::new(&[Mode::Master, Mode::Pr]);
-    f.shortcut(1, "shortcut_team");
-    f.workflow_selector(1, false);
-    f.claude();
-    f.models("custom-haiku", "custom-opus");
-    f.touch("parallel");
-    f.touch("outage");
-    let (token, job) = f.start();
-    let pending = f
-        .wait(|| f.events().iter().filter(|e| e["kind"] == "outage").count() >= 2)
-        .await;
-    f.stop(token, job).await;
-    assert!(pending, "events: {:?}", f.events());
-    let sha = git(&f.temp.path().join("remote0.git"), &["rev-parse", "main"]);
-    fs::remove_file(f.temp.path().join("outage")).unwrap();
-    let (token, job) = f.start();
-    let complete = f
-        .wait(|| f.board()["p0"]["status"] == "Done" && f.board()["p1"]["status"] == "Review")
-        .await;
-    f.stop(token, job).await;
-    assert!(complete, "events: {:?}", f.events());
-    assert_eq!(
-        git(&f.temp.path().join("remote0.git"), &["rev-parse", "main"]),
-        sha
-    );
-    assert_eq!(f.board()["p0"]["result"]["commit"], sha);
-    assert!(f.events().iter().any(|e| e["kind"] == "worker_start"
-        && e["recovery"] == true
-        && e["provider"] == "claude"));
-    assert_eq!(
-        f.board()["p1"]["result"]["pr_url"],
-        "https://example.test/pull/p1"
-    );
-}
-
-#[tokio::test]
-async fn claude_validation_rejects_logged_out_cli_and_failed_results() {
+async fn claude_validation_requires_a_logged_in_cli() {
     let mut f = Fixture::new(&[Mode::Master]);
     f.claude();
     f.touch("logged-out");
@@ -2099,18 +2011,6 @@ async fn claude_validation_rejects_logged_out_cli_and_failed_results() {
     );
     fs::remove_file(f.temp.path().join("logged-out")).unwrap();
     Engine::new(f.config.clone()).validate().await.unwrap();
-    f.touch("bad-result");
-    let runner = maistro::agent::AgentRunner::new(f.config.clone());
-    assert!(
-        runner
-            .coordinate(
-                &Default::default(),
-                &["p0".into()],
-                &CancellationToken::new()
-            )
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]

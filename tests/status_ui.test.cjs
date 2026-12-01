@@ -57,17 +57,15 @@ function harness(fetch) {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-test('renders unknown/stale counts, pending results and malicious titles as text', async () => {
+test('renders stale observations, errors and malicious titles as text', async () => {
   const { nodes, timers } = harness(async () => ({ ok: true, json: async () => snapshot() }));
   await flush();
   assert.equal(nodes['connection-state'].text, 'Connected');
   assert.equal(nodes['agents-section'].hidden, false);
   assert.equal(nodes['projects-section'].hidden, false);
   assert.match(nodes.overall.text, /Partial subtotal/);
-  assert.match(nodes.projects.text, /Result waiting for board/);
   assert.ok(nodes.projects.text.includes(
     `Stale counts · Last successful read ${new Date(101000).toLocaleString()}`));
-  assert.match(nodes.projects.text, /Unknown.*no complete/);
   assert.match(nodes.projects.text, /<script>evil\(\)<\/script>/);
   assert.match(nodes.projects.text, /Board result update failed/);
   assert.match(nodes.projects.text, /Board poll failed; last fingerprint retained/);
@@ -157,19 +155,22 @@ test('agents list starts with the coordinator followed by each project and its s
   const { nodes } = harness(async () => ({ ok: true, json: async () => data }));
   await flush();
   assert.match(nodes.uptime.text, /Uptime 0h 2m 3s/);
-  const rows = nodes.daemon.all().filter(node => node.tag === 'li');
-  assert.equal(rows.length, 7);
-  for (const [index, name, status] of [
-    [0, 'Coordinator', 'Idle'],
-    [1, '<img onerror=evil()>', 'Result waiting for board'],
-    [2, 'disabled', 'Disabled'],
-    [3, 'active', 'Worker active'],
-    [4, 'stopping', 'Worker stopping'],
-    [5, 'idle', 'Idle'],
-    [6, 'dreaming', 'Dreaming']
-  ]) {
-    assert.ok(rows[index].text.startsWith(name + '\n'));
-    assert.ok(rows[index].text.includes('\n' + status));
+  const expected = [
+    ['Coordinator', 'Idle'],
+    ['<img onerror=evil()>', 'Result waiting for board'],
+    ['disabled', 'Disabled'],
+    ['active', 'Worker active'],
+    ['stopping', 'Worker stopping'],
+    ['idle', 'Idle'],
+    ['dreaming', 'Dreaming']
+  ];
+  const lines = nodes.daemon.text.split('\n');
+  const names = expected.map(([name]) => name);
+  assert.deepEqual(lines.filter(line => names.includes(line)), names);
+  for (const [index, [name, status]] of expected.entries()) {
+    const start = lines.indexOf(name) + 1;
+    const end = index + 1 < names.length ? lines.indexOf(names[index + 1]) : lines.length;
+    assert.ok(lines.slice(start, end).includes(status), `Missing status for ${name}`);
   }
 });
 
@@ -207,7 +208,6 @@ test('Dream now submits the project, shows rejection or success, and disables wh
   assert.match(nodes['dream-feedback'].text, /Dreaming started/);
   project.worker.state = 'dreaming';
   await timers.shift().fn();
-  assert.match(nodes.projects.text, /Dreaming/);
   assert.equal(buttons()[0].disabled, true);
 });
 

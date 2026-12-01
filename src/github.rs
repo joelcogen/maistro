@@ -275,9 +275,14 @@ mod tests {
     #[test]
     fn git_uses_saved_token_only_for_github_and_never_stores_it() {
         let dir = tempfile::tempdir().unwrap();
-        let config = "[credential]\nhelper = !echo stale-helper >&2; exit 1\n";
+        let config = "[credential]\nhelper = store --file=stored-credentials\n";
+        let stored = "https://stale:old@github.com\nhttps://other:other_password@example.test\n";
         fs::write(dir.path().join("global-config"), config).unwrap();
-        for (host, success) in [("github.com", true), ("example.test", false)] {
+        fs::write(dir.path().join("stored-credentials"), stored).unwrap();
+        for (host, username, password) in [
+            ("github.com", "x-access-token", "github_pat_test"),
+            ("example.test", "other", "other_password"),
+        ] {
             let mut child = git(dir.path(), &["credential", "fill"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -286,13 +291,16 @@ mod tests {
                 .unwrap();
             writeln!(child.stdin.take().unwrap(), "protocol=https\nhost={host}\n").unwrap();
             let result = child.wait_with_output().unwrap();
-            assert_eq!(result.status.success(), success);
+            assert!(result.status.success() && result.stderr.is_empty());
             let out = String::from_utf8(result.stdout).unwrap();
-            assert_eq!(out.contains("password=github_pat_test"), success);
-            if success {
-                assert!(result.stderr.is_empty());
-                assert!(out.contains("username=x-access-token"));
-            }
+            assert!(
+                out.lines()
+                    .any(|line| line == format!("username={username}"))
+            );
+            assert!(
+                out.lines()
+                    .any(|line| line == format!("password={password}"))
+            );
         }
         let mut child = git(dir.path(), &["credential", "approve"])
             .stdin(std::process::Stdio::piped())
@@ -306,11 +314,14 @@ mod tests {
             fs::read_to_string(dir.path().join("global-config")).unwrap(),
             config
         );
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("stored-credentials")).unwrap(),
+            stored
+        );
     }
 
     #[test]
-    fn standard_github_ssh_urls_use_https_without_modifying_remote_configuration() {
+    fn github_ssh_urls_are_rewritten_only_for_the_worker_process() {
         let dir = tempfile::tempdir().unwrap();
         for url in [
             "git@github.com:owner/repo.git",
@@ -331,6 +342,17 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), url);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let ssh_url = "git@github.com:owner/repo.git";
+        let output = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("global-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .args(["ls-remote", "--get-url", ssh_url])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), ssh_url);
     }
 }

@@ -23,8 +23,11 @@ def call(name, args):
         project = project[5:]
     if (ROOT / ('poll-fail-' + project)).exists():
         raise RuntimeError('simulated read failure')
-    if (ROOT / ('poll-slow-' + project)).exists():
-        time.sleep(20)
+    hold = ROOT / ('poll-slow-' + project)
+    if hold.exists():
+        (ROOT / ('poll-stalled-' + project)).touch()
+        while hold.exists():
+            time.sleep(0.05)
     if name == 'get_workspaces':
         return [{'workspace_id': 'workspace'}]
     if name == 'list_databases':
