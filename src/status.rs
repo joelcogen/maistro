@@ -35,6 +35,10 @@ pub struct Counts {
     pub done: u64,
 }
 impl Counts {
+    pub(crate) fn queue_empty(self) -> bool {
+        self.ready == 0 && self.in_progress == 0
+    }
+
     fn add(&mut self, other: Self) {
         self.ready = self.ready.saturating_add(other.ready);
         self.in_progress = self.in_progress.saturating_add(other.in_progress);
@@ -168,6 +172,7 @@ pub struct ProjectStatus {
     pub board_url: Option<String>,
     pub story: Option<Story>,
     pub worker: Activity,
+    pub manager: Option<Activity>,
     pub last_outcome: Option<Outcome>,
     pub observation: Observation,
     pub polling: Polling,
@@ -219,6 +224,13 @@ impl Status {
                     p.worker_effort(&config.agents).map(str::to_owned),
                     p.worker(&config.agents).to_owned(),
                 ),
+                manager: p.manager_prompt.as_ref().map(|_| {
+                    Activity::new(
+                        if p.enabled { "idle" } else { "disabled" },
+                        p.manager_effort(&config.agents).map(str::to_owned),
+                        p.manager_model(&config.agents).to_owned(),
+                    )
+                }),
                 last_outcome: None,
                 polling: Polling {
                     method: if p.is_shortcut() && !p.shortcut_api() {
@@ -270,6 +282,9 @@ impl Status {
         view.coordinator.refresh();
         for p in &mut view.projects {
             p.worker.refresh();
+            if let Some(manager) = &mut p.manager {
+                manager.refresh();
+            }
         }
         let mut total = Counts::default();
         for p in &view.projects {
@@ -291,7 +306,7 @@ impl Status {
                 return None;
             }
             let counts = project.observation.counts?;
-            if counts.ready > 0 || counts.in_progress > 0 {
+            if !counts.queue_empty() {
                 return None;
             }
             total.add(counts);
@@ -426,6 +441,24 @@ impl Status {
         worker.finish("idle", "Dream phase finished");
         worker.last_error = (!completed).then_some("Dream phase failed; see private daemon logs");
     }
+    pub fn manager_started(&mut self, id: &str) {
+        let manager = self.project(id).manager.as_mut().unwrap();
+        manager.start("managing");
+        manager.latest_event = "Manager running";
+        manager.last_error = None;
+    }
+    pub fn manager_finished(&mut self, id: &str, completed: bool) {
+        let manager = self.project(id).manager.as_mut().unwrap();
+        manager.finish(
+            "idle",
+            if completed {
+                "Manager finished"
+            } else {
+                "Manager failed"
+            },
+        );
+        manager.last_error = (!completed).then_some("Manager failed; see private daemon logs");
+    }
     pub fn worker_finished(&mut self, id: &str, outcome: Option<Outcome>, failed: bool) {
         if outcome.is_some() {
             self.project(id).last_outcome = outcome;
@@ -516,9 +549,27 @@ struct DreamApi {
     stop: CancellationToken,
 }
 
+pub(crate) enum ManagerRejection {
+    UnknownProject,
+    Disabled,
+    NotConfigured,
+    Busy,
+}
+
+pub(crate) struct ManagerRequest {
+    pub project_id: String,
+    pub reply: oneshot::Sender<Result<(), ManagerRejection>>,
+}
+
+#[derive(Clone)]
+struct ManagerApi {
+    requests: mpsc::Sender<ManagerRequest>,
+    stop: CancellationToken,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DreamInput {
+struct ProjectInput {
     project_id: String,
 }
 
@@ -531,14 +582,20 @@ pub(crate) async fn serve(
     listener: TcpListener,
     status: Published,
     requests: mpsc::Sender<DreamRequest>,
+    manager_requests: mpsc::Sender<ManagerRequest>,
     stop: CancellationToken,
 ) -> Result<()> {
     let dream = post(dream_request).with_state(DreamApi {
         requests,
         stop: stop.clone(),
     });
+    let manager = post(manager_request).with_state(ManagerApi {
+        requests: manager_requests,
+        stop: stop.clone(),
+    });
     let app = Router::new()
         .route("/api/dream", dream.layer(DefaultBodyLimit::max(4096)))
+        .route("/api/manager", manager.layer(DefaultBodyLimit::max(4096)))
         .fallback(handle)
         .with_state(status);
     axum::serve(listener, app)
@@ -549,11 +606,13 @@ pub(crate) async fn serve(
 
 async fn dream_request(
     State(api): State<DreamApi>,
-    input: Result<Json<DreamInput>, JsonRejection>,
+    input: Result<Json<ProjectInput>, JsonRejection>,
 ) -> Response {
     let Json(input) = match input {
         Ok(input) => input,
-        Err(error) => return dream_response(error.status(), "Send a JSON body with a project_id."),
+        Err(error) => {
+            return action_response(error.status(), "Send a JSON body with a project_id.");
+        }
     };
     let (reply, result) = oneshot::channel();
     let request = DreamRequest {
@@ -605,10 +664,51 @@ async fn dream_request(
             "Dream requests are currently unavailable. Try again.",
         ),
     };
-    dream_response(code, message)
+    action_response(code, message)
 }
 
-fn dream_response(code: StatusCode, message: &'static str) -> Response {
+async fn manager_request(
+    State(api): State<ManagerApi>,
+    input: Result<Json<ProjectInput>, JsonRejection>,
+) -> Response {
+    let Json(input) = match input {
+        Ok(input) => input,
+        Err(error) => {
+            return action_response(error.status(), "Send a JSON body with a project_id.");
+        }
+    };
+    let (reply, result) = oneshot::channel();
+    let request = ManagerRequest {
+        project_id: input.project_id,
+        reply,
+    };
+    let result = if api.requests.try_send(request).is_ok() {
+        tokio::select! {
+            _ = api.stop.cancelled() => None,
+            result = result => result.ok(),
+        }
+    } else {
+        None
+    };
+    use ManagerRejection::*;
+    let (code, message) = match result {
+        Some(Ok(())) => (StatusCode::ACCEPTED, "Manager started."),
+        Some(Err(UnknownProject)) => (StatusCode::NOT_FOUND, "Project not found."),
+        Some(Err(Disabled)) => (StatusCode::CONFLICT, "This project is disabled."),
+        Some(Err(NotConfigured)) => (StatusCode::CONFLICT, "This project has no manager prompt."),
+        Some(Err(Busy)) => (
+            StatusCode::CONFLICT,
+            "This project is busy. Try again when it is idle.",
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Manager requests are currently unavailable. Try again.",
+        ),
+    };
+    action_response(code, message)
+}
+
+fn action_response(code: StatusCode, message: &'static str) -> Response {
     status_response(
         Method::POST,
         code,
@@ -1108,7 +1208,7 @@ mod tests {
         assert_eq!(project.story.as_ref().unwrap().url.as_deref(), Some(url));
     }
     #[tokio::test]
-    async fn http_serves_status_locally_and_limits_writes_to_dream_requests() {
+    async fn http_serves_status_locally_and_limits_writes_to_action_requests() {
         let listener = bind(0).await.unwrap();
         let address = listener.local_addr().unwrap();
         assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
@@ -1123,7 +1223,14 @@ mod tests {
         let (_sender, receiver) = watch::channel(initial.clone());
         let stop = CancellationToken::new();
         let (requests, mut queued) = mpsc::channel(1);
-        let job = tokio::spawn(serve(listener, receiver, requests, stop.clone()));
+        let (manager_requests, _manager_queue) = mpsc::channel(1);
+        let job = tokio::spawn(serve(
+            listener,
+            receiver,
+            requests,
+            manager_requests,
+            stop.clone(),
+        ));
         for (method, path, expected) in [
             ("HEAD", "/api/status", 200),
             ("POST", "/api/status", 405),

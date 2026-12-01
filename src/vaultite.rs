@@ -711,29 +711,40 @@ pub async fn deliver(
     target: &str,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     with_client(config, timeout, cancel, async |client| {
         let base = read(client, project).await?;
         let Some(story) = base.find(&completion.story.story_id) else {
-            return Ok(());
+            return Ok(false);
         };
-        if story.status != project.statuses.in_progress {
-            return Ok(());
+        if story.status != project.statuses.in_progress && story.status != target {
+            return Ok(false);
         }
         let marker = format!("<!-- maistro-completion:{} -->", completion.id);
-        let (_, body) = note_parts(
-            story
-                .text
-                .as_deref()
-                .context("Vaultite story note was not read")?,
-        )?;
+        let terminal_text;
+        let text = if let Some(text) = &story.text {
+            text
+        } else {
+            terminal_text = read_text(client, &story.path).await?;
+            &terminal_text
+        };
+        let (frontmatter, body) = note_parts(text)?;
+        ensure!(
+            property_value(property(frontmatter, "id")?)? == story.id
+                && property_value(property(frontmatter, "status")?)? == story.status,
+            "Vaultite story changed during result verification"
+        );
         let has_result = comments_section(body).is_some_and(|section| {
             body[section.body]
                 .lines()
                 .any(|line| line.starts_with(MACHINE_AUTHOR) && line.trim_end().ends_with(&marker))
         });
+        if story.status == target {
+            return Ok(has_result);
+        }
         let result = (!has_result).then(|| completion_comment(completion));
-        save(client, story, target, result.as_deref()).await
+        save(client, story, target, result.as_deref()).await?;
+        Ok(true)
     })
     .await
 }

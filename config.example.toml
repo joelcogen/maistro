@@ -1,4 +1,4 @@
-# Optional read-only page and /api/status. Always binds to 127.0.0.1.
+# Optional status dashboard and manual agent actions. Always binds to 127.0.0.1.
 [status]
 enabled = false
 port = 8044
@@ -60,6 +60,11 @@ enabled = true
 # Omit both levels for the provider model default and inherited/default effort.
 # worker = "gpt-6-luna"
 # worker_effort = "medium"
+# Optional prompt to run after this project's story queue drains.
+# manager_prompt = "Check the latest changes and report any follow-up."
+# Manager model and effort independently default to the coordinator's settings.
+# manager_model = "gpt-6-luna"
+# manager_effort = "medium"
 # Optional repository-root maistro-coordinator.md and maistro-worker.md add
 # instructions for each agent; no prompt configuration is needed (see README.md).
 

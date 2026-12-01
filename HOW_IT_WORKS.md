@@ -134,8 +134,8 @@ unauthenticated access to project IDs, story titles/IDs, safe board/workflow and
 story links, and concise diagnostics. Titles render as text and links allow
 only HTTP(S). Detailed failure output stays in private logs and the story source.
 
-The Agents box shows coordinator and worker status, configured effort, uptime,
-and time since the last coordination pass started. Disabled projects stay visible.
+The Agents box shows agent status, configured model and effort, uptime, and time
+since the last coordination pass started. Disabled projects stay visible.
 Project cards show the current story, board and story links, worker timing, and
 errors. Pending results stay visible until the coordinator records them in the
 source. Dashboard observations reset on restart.
@@ -156,6 +156,24 @@ including stale ones. Missing projects, including disabled projects, make the
 total partial; compact warnings identify partial or stale totals. Both views use
 the same six count tiles, arranged in three columns on phones. The coordinator
 authorizes stories from fresh source reads.
+
+## Manager runs
+
+Maistro tracks each configured project's queue independently. Recording a story
+in Review, Done, or Blocked, or observing an increase in one of those lanes,
+makes a manager run eligible. Maistro waits for a complete board read that shows
+zero Ready and In Progress stories and for the project's checkout to become idle.
+Repeated reads of the same empty queue do not start another run.
+
+**Run manager** sends `POST /api/manager` with the project ID. It can start the
+prompt with queued stories if no coordinator pass or other work is using the
+project. During a manager run, story dispatch and dreams wait for that project's
+checkout. Polling and other projects continue, and Maistro checks for new work
+when the manager finishes.
+
+The manager runs the configured prompt in the checkout with the worker timeout.
+Its output and any errors go to private daemon logs. Maistro displays failures
+on the dashboard and releases the checkout once the process stops.
 
 ## Daily dream phases
 

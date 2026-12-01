@@ -33,12 +33,17 @@ model = args[args.index('--model' if claude else '-m') + 1]
 prompt = sys.stdin.read()
 coordinator = '\nPROJECTS=' in prompt
 dream = '\nDREAM=' in prompt
+manager = prompt.startswith('Manager fixture')
 defaults = ['haiku', 'opus'] if claude else ['gpt-6-luna', 'gpt-6-astra']
 models = json.loads((ROOT / 'models.json').read_text()) if (ROOT / 'models.json').exists() else defaults
 efforts = json.loads((ROOT / 'efforts.json').read_text()) if (ROOT / 'efforts.json').exists() else [None, None]
-expected_model = models[0 if coordinator else 1]
-effort = efforts[0 if coordinator else 1]
-if not coordinator and (ROOT / 'project-settings.json').exists():
+expected_model = models[0 if coordinator or manager else 1]
+effort = efforts[0 if coordinator or manager else 1]
+if manager:
+    project = Path.cwd().name
+    expected_prompt, expected_model, effort = json.loads((ROOT / 'manager-settings.json').read_text())[project]
+    assert prompt == expected_prompt
+elif not coordinator and (ROOT / 'project-settings.json').exists():
     project = json.loads(prompt.split('\nPROJECT=')[1].splitlines()[0])['id'] if dream else json.loads(prompt.split('\nASSIGNMENT=')[1].splitlines()[0])['project_id']
     expected_model, effort = json.loads((ROOT / 'project-settings.json').read_text())[project]
 assert model == expected_model
@@ -63,12 +68,18 @@ if claude:
     assert json.loads(args[args.index('--settings') + 1])['disableAllHooks'] is True
     assert args[args.index('--disallowedTools') + 1] == 'Agent,Task'
     connections = json.loads(Path(args[args.index('--mcp-config') + 1]).read_text())['mcpServers']
-    json.loads(args[args.index('--json-schema') + 1])
+    if manager:
+        assert '--json-schema' not in args
+    else:
+        json.loads(args[args.index('--json-schema') + 1])
 else:
-    output = Path(args[args.index('-o') + 1])
     assert 'features.multi_agent=false' in args
     assert '--no-daemon' in args and '--ephemeral' in args
-    json.loads(Path(args[args.index('--output-schema') + 1]).read_text())
+    if manager:
+        assert '--output-schema' not in args and '-o' not in args
+    else:
+        output = Path(args[args.index('-o') + 1])
+        json.loads(Path(args[args.index('--output-schema') + 1]).read_text())
 
 
 def event(kind, **fields):
@@ -92,6 +103,21 @@ def stopped(signum, frame):
 
 signal.signal(signal.SIGTERM, stopped)
 print(json.dumps({'type': 'thread.started', 'thread_id': str(os.getpid())}), flush=True)
+if manager:
+    assert Path.cwd() == ROOT / project
+    if claude:
+        assert set(connections) == {'utility'}
+    else:
+        assert 'mcp_servers.appflowy.enabled=false' in args
+    event('manager_start', project=project, model=model, effort=effort)
+    while (ROOT / ('hold-manager-' + project)).exists():
+        time.sleep(0.05)
+    event('manager_finish', project=project)
+    if claude:
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Manager checked.'}))
+    else:
+        print(json.dumps({'type': 'turn.completed'}))
+    sys.exit(0)
 (ROOT / ('coordinator-prompt.txt' if coordinator else Path.cwd().name + '-worker-prompt.txt')).write_text(prompt)
 if coordinator:
     assert all(name not in os.environ for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'MAISTRO_GITHUB_TOKEN'))
@@ -142,7 +168,7 @@ if coordinator:
     with (ROOT / 'board.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         board = json.loads((ROOT / 'board.json').read_text())
-        result = dict(assignments=[], cancel=[], acknowledged=[], notes=[], observations=[], retry_projects=[], vaultite_blockers=[])
+        result = dict(assignments=[], cancel=[], acknowledged=[], recorded=[], notes=[], observations=[], retry_projects=[], vaultite_blockers=[])
         for project in projects:
             if project['source'] == 'Vaultite':
                 continue
@@ -164,9 +190,12 @@ if coordinator:
             if story['status'] == 'In Progress':
                 story['status'] = completion['target_status']
                 story['result'] = completion['report']
+                result['recorded'].append(completion['id'])
             result['acknowledged'].append(completion['id'])
-            if (ROOT / 'queued-ready').exists():
-                (ROOT / 'queued-ready').unlink()
+            queued = [ROOT / 'queued-ready', ROOT / ('queued-ready-' + completion['story']['project_id'])]
+            if any(path.exists() for path in queued):
+                for path in queued:
+                    path.unlink(missing_ok=True)
                 story['id'] = 'next-story'
                 story['status'] = 'Ready'
         busy = {a['project_id'] for a in snapshot['active']}
@@ -204,6 +233,7 @@ if coordinator:
         result['observations'] = []
     if (ROOT / 'delivery-incomplete').exists():
         result['acknowledged'] = []
+        result['recorded'] = []
     event('coordinator_read', observations=result['observations'])
     while (ROOT / 'luna-hold').exists():
         time.sleep(0.05)
@@ -294,6 +324,12 @@ else:
     project = assignment['project_id']
     assert Path.cwd() == ROOT / project
     event('worker_start', model=model, project=project, recovery=assignment['recovery'], git=git_config)
+    if (ROOT / ('block-worker-' + project)).exists():
+        finish(dict(outcome='blocked', summary='Fixture blocker', tests=[], commit=None, pr_url=None))
+        sys.exit(0)
+    if assignment['story_id'] == 'next-story':
+        while (ROOT / 'hold-next-story').exists():
+            time.sleep(0.05)
     if local:
         assert 'LOCAL MASTER MODE:' in prompt and 'PR MODE:' not in prompt
     elif git_config['mode'] == 'pr':

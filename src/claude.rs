@@ -109,11 +109,14 @@ pub(crate) async fn validate(config: &Config) -> Result<()> {
     let help = process::checked(cmd, Duration::from_secs(15)).await?;
     if config.agents.coordinator_effort.is_some()
         || config.agents.worker_effort.is_some()
-        || config.projects.iter().any(|p| p.worker_effort.is_some())
+        || config
+            .projects
+            .iter()
+            .any(|p| p.worker_effort.is_some() || p.manager_effort.is_some())
     {
         ensure!(
             help.contains("--effort"),
-            "installed Claude Code lacks --effort; upgrade it or omit agents.coordinator_effort and agents.worker_effort and projects[].worker_effort"
+            "installed Claude Code lacks --effort; upgrade it or omit agents.coordinator_effort, agents.worker_effort, projects[].worker_effort and projects[].manager_effort"
         );
     }
     for flag in [
@@ -157,7 +160,7 @@ pub(crate) async fn invoke(
     config: &Config,
     invocation: Invocation<'_>,
     prompt: &str,
-    schema: Value,
+    schema: Option<Value>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let project = invocation.project();
@@ -167,22 +170,7 @@ pub(crate) async fn invoke(
     let temporary = tempfile::Builder::new()
         .prefix("invocation-")
         .tempdir_in(runtime)?;
-    let (role, model, effort, cwd, timeout) = match project {
-        Some(p) => (
-            p.id.as_str(),
-            p.worker(&config.agents),
-            p.worker_effort(&config.agents),
-            p.repo.as_path(),
-            config.orchestrator.worker_timeout_seconds,
-        ),
-        None => (
-            "coordinator",
-            config.agents.coordinator(),
-            config.agents.coordinator_effort.as_deref(),
-            temporary.path(),
-            config.orchestrator.coordinator_timeout_seconds,
-        ),
-    };
+    let (role, model, effort, cwd, timeout) = invocation.settings(config, temporary.path());
     let log = logs.join(format!("{role}-{}.jsonl", uuid::Uuid::new_v4()));
     let mut cmd = Command::new(&config.agents.claude);
     cmd.current_dir(cwd)
@@ -195,9 +183,7 @@ pub(crate) async fn invoke(
             "--no-session-persistence",
             "--model",
             model,
-            "--json-schema",
         ])
-        .arg(serde_json::to_string(&schema)?)
         .args([
             "--strict-mcp-config",
             "--settings",
@@ -205,6 +191,9 @@ pub(crate) async fn invoke(
             "--disallowedTools",
             "Agent,Task",
         ]);
+    if let Some(schema) = &schema {
+        cmd.arg("--json-schema").arg(serde_json::to_string(schema)?);
+    }
     if let Some(effort) = effort {
         // Claude's environment override outranks --effort. Only remove it when
         // Maistro explicitly configures this role; otherwise preserve inheritance.
@@ -264,26 +253,20 @@ pub(crate) async fn invoke(
     )?;
     cmd.arg("--mcp-config").arg(&mcp_path);
     tracing::info!(role, model, configured_effort=effort.unwrap_or("inherited/default"), provider="claude", log=%log.display(), "agent starting");
-    let result = process::run(
-        cmd,
-        prompt,
-        Duration::from_secs(timeout),
-        cancel,
-        Some(&log),
-    )
-    .await
-    .with_context(|| format!("{role}: Claude agent failed; inspect {}", log.display()))?;
+    let result = process::run(cmd, prompt, timeout, cancel, Some(&log))
+        .await
+        .with_context(|| format!("{role}: Claude agent failed; inspect {}", log.display()))?;
     ensure!(
         result.code == 0,
         "{role}: Claude exited {}; inspect {}",
         result.code,
         log.display()
     );
-    parse_result(&result.stdout)
+    parse_result(&result.stdout, schema.is_some())
         .with_context(|| format!("{role}: invalid Claude result; inspect {}", log.display()))
 }
 
-fn parse_result(stdout: &str) -> Result<Value> {
+fn parse_result(stdout: &str, structured: bool) -> Result<Value> {
     let mut output = None;
     for line in stdout.lines() {
         let event: Value = serde_json::from_str(line).context("invalid Claude JSON event")?;
@@ -294,11 +277,15 @@ fn parse_result(stdout: &str) -> Result<Value> {
                 event["subtype"] == "success" && event["is_error"] == false,
                 "Claude turn failed"
             );
-            let value = event
-                .get("structured_output")
-                .filter(|v| v.is_object())
-                .context("Claude did not produce a structured result")?;
-            output = Some(value.clone());
+            output = Some(if structured {
+                event
+                    .get("structured_output")
+                    .filter(|v| v.is_object())
+                    .context("Claude did not produce a structured result")?
+                    .clone()
+            } else {
+                Value::Null
+            });
         }
     }
     output.context("Claude did not complete its turn")
@@ -311,11 +298,11 @@ mod tests {
     fn structured_result_requires_successful_complete_turn() {
         let good = json!({"type":"result", "subtype":"success", "is_error":false, "structured_output":{"outcome":"blocked"}});
         assert_eq!(
-            parse_result(&format!("{{\"type\":\"system\"}}\n{good}\n")).unwrap()["outcome"],
+            parse_result(&format!("{{\"type\":\"system\"}}\n{good}\n"), true).unwrap()["outcome"],
             "blocked"
         );
         for bad in ["".into(), "not json".into(), json!({"type":"result","subtype":"success","is_error":false}).to_string(), json!({"type":"result","subtype":"error_max_turns","is_error":true,"structured_output":{}}).to_string(), format!("{good}\n{good}"), format!("{good}\n{{\"type\":\"error\"}}") ] {
-            assert!(parse_result(&bad).is_err(), "accepted {bad}");
+            assert!(parse_result(&bad, true).is_err(), "accepted {bad}");
         }
     }
     #[test]

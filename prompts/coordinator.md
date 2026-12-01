@@ -223,11 +223,14 @@ For each pending result, read CURRENT status and all comments. If In Progress:
    never duplicate the comment. For blocked outcomes, use `Blocked:` on the first
    line and retain the same remaining format.
 2. Set the status directly to target_status. Do not route master work through Review.
-3. Read back both comment and status before returning the id in acknowledged.
+3. Read back both comment and status before returning the id in acknowledged
+   and recorded.
 
-If already at target_status with the completion marker, acknowledge without writing.
+If already at target_status with the completion marker, include the id in
+acknowledged and recorded without writing.
 If the human moved it to any other status, preserve their choice and acknowledge
-without writing; never overwrite Cancelled or Backlog. On any required read, write or
+without writing or including it in recorded; never overwrite Cancelled or Backlog.
+On any required read, write or
 verification failure, leave unacknowledged and include the project in retry_projects.
 
 For each project with NO active story and NO pending completion in the supplied

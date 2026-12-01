@@ -44,7 +44,7 @@ function snapshot() {
 }
 function harness(fetch) {
   const document = { activeElement: null, createElement: tag => new Node(tag, document), getElementById: id => nodes[id] };
-  const ids = ['connection', 'connection-state', 'connection-detail', 'uptime', 'daemon', 'overall', 'projects', 'agents-section', 'projects-section', 'dream-feedback'];
+  const ids = ['connection', 'connection-state', 'connection-detail', 'uptime', 'daemon', 'overall', 'projects', 'agents-section', 'projects-section', 'dream-feedback', 'manager-feedback'];
   const nodes = Object.fromEntries(ids.map(id => [id, new Node('div', document)]));
   nodes.connection.className = 'status status-yellow';
   nodes['connection-state'].textContent = 'Connecting…';
@@ -56,6 +56,35 @@ function harness(fetch) {
   return { nodes, timers, document };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('Run manager is available for configured projects and posts only the project ID', async () => {
+  const data = snapshot();
+  const project = data.projects[0];
+  project.worker.state = 'idle';
+  project.manager = { state: 'idle', configured_model: 'manager-model', configured_effort: 'high' };
+  let release;
+  const { nodes, timers } = harness(async (path, options) => {
+    if (path === 'api/status') return { ok: true, json: async () => data };
+    assert.equal(path, 'api/manager');
+    assert.equal(options.method, 'POST');
+    assert.deepEqual(JSON.parse(options.body), { project_id: project.id });
+    await new Promise(resolve => { release = resolve; });
+    return { ok: true };
+  });
+  await flush();
+  const button = () => nodes.projects.all().find(n => n['aria-label'] === `Run manager for ${project.id}`);
+  assert.equal(nodes.projects.all().filter(n => n['aria-label']?.startsWith('Run manager')).length, 1);
+  const submitted = button().click();
+  assert.equal(button().disabled, true);
+  assert.match(nodes['manager-feedback'].text, /Starting manager/);
+  release();
+  await submitted;
+  assert.match(nodes['manager-feedback'].text, /Manager started/);
+  project.manager.state = 'managing';
+  await timers.shift().fn();
+  assert.equal(button().disabled, true);
+  assert.match(nodes.daemon.text, /manager-model · high\nManager running/);
+});
 
 test('renders stale observations, errors and malicious titles as text', async () => {
   const { nodes, timers } = harness(async () => ({ ok: true, json: async () => snapshot() }));

@@ -218,6 +218,13 @@ pub struct Project {
     /// Independent overrides of agents.worker and agents.worker_effort.
     pub worker: Option<String>,
     pub worker_effort: Option<String>,
+    /// Optional repository prompt and independent coordinator-setting overrides.
+    #[serde(skip_serializing)]
+    pub manager_prompt: Option<String>,
+    #[serde(skip_serializing)]
+    pub manager_model: Option<String>,
+    #[serde(skip_serializing)]
+    pub manager_effort: Option<String>,
     pub repo: PathBuf,
     pub appflowy_url: Option<String>,
     pub appflowy_page: Option<String>,
@@ -253,7 +260,17 @@ impl Project {
             .as_deref()
             .or(agents.worker_effort.as_deref())
     }
-    pub fn validate_worker_settings(&self, agents: &Agents) -> Result<()> {
+    pub fn manager_model<'a>(&'a self, agents: &'a Agents) -> &'a str {
+        self.manager_model
+            .as_deref()
+            .unwrap_or_else(|| agents.coordinator())
+    }
+    pub fn manager_effort<'a>(&'a self, agents: &'a Agents) -> Option<&'a str> {
+        self.manager_effort
+            .as_deref()
+            .or(agents.coordinator_effort.as_deref())
+    }
+    pub fn validate_agent_settings(&self, agents: &Agents) -> Result<()> {
         if let Some(model) = &self.worker {
             agents
                 .provider
@@ -262,6 +279,22 @@ impl Project {
         agents.provider.validate_effort(
             &format!("projects.{}.worker_effort", self.id),
             self.worker_effort.as_deref(),
+        )?;
+        if let Some(model) = &self.manager_model {
+            agents
+                .provider
+                .validate_model(&format!("projects.{}.manager_model", self.id), model)?;
+        }
+        ensure!(
+            self.manager_prompt
+                .as_deref()
+                .is_none_or(|prompt| !prompt.trim().is_empty()),
+            "{}: manager_prompt must not be blank",
+            self.id
+        );
+        agents.provider.validate_effort(
+            &format!("projects.{}.manager_effort", self.id),
+            self.manager_effort.as_deref(),
         )
     }
 
@@ -442,7 +475,7 @@ impl Config {
         let mut servers = std::collections::HashMap::new();
         let mut vaultite_bases = HashSet::new();
         for p in &self.projects {
-            p.validate_worker_settings(&self.agents)?;
+            p.validate_agent_settings(&self.agents)?;
             ensure!(
                 identifier(&p.id) && ids.insert(&p.id),
                 "invalid or duplicate project ID: {}",

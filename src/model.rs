@@ -138,6 +138,9 @@ pub struct Coordination {
     pub assignments: Vec<Assignment>,
     pub cancel: Vec<StoryRef>,
     pub acknowledged: Vec<String>,
+    /// Acknowledged results verified at their target status with their completion marker.
+    #[serde(default)]
+    pub recorded: Vec<String>,
     pub notes: Vec<String>,
     /// Projects with an incomplete coordination decision or failed remote operation.
     pub retry_projects: Vec<String>,
@@ -204,7 +207,26 @@ impl Coordination {
                 "unknown/duplicate completion acknowledgement"
             );
         }
+        let mut recorded = HashSet::new();
+        for id in &self.recorded {
+            ensure!(
+                acked.contains(id) && recorded.insert(id),
+                "unknown/duplicate recorded completion"
+            );
+        }
         Ok(())
+    }
+
+    pub(crate) fn board_counts(&self, id: &str) -> Option<crate::status::Counts> {
+        let mut reads = self
+            .observations
+            .iter()
+            .filter(|read| read.project_id == id);
+        let read = reads.next()?;
+        if read.read != crate::status::ReadState::Complete || reads.next().is_some() {
+            return None;
+        }
+        read.counts
     }
 }
 
@@ -223,7 +245,7 @@ pub fn coordination_schema() -> Value {
             "pr":{"anyOf":[object(json!({"branch":{"type":["string","null"]}})), {"type":"null"}]}
         }))},
         "cancel":{"type":"array","items":object(json!({"project_id":{"type":"string"},"story_id":{"type":"string"}}))},
-        "acknowledged":strings(), "notes":strings(), "retry_projects":strings(),
+        "acknowledged":strings(), "recorded":strings(), "notes":strings(), "retry_projects":strings(),
         "vaultite_blockers":{"type":"array","items":object(json!({
             "project_id":{"type":"string"}, "story_id":{"type":"string"}, "reason":{"type":"string"}
         }))},

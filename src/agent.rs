@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -18,13 +18,46 @@ pub(crate) enum Invocation<'a> {
     Coordinator(&'a [&'a Project]),
     Story(&'a Project),
     Dream(&'a Project),
+    Manager(&'a Project),
 }
 
 impl<'a> Invocation<'a> {
     pub fn project(self) -> Option<&'a Project> {
         match self {
             Self::Coordinator(_) => None,
-            Self::Story(project) | Self::Dream(project) => Some(project),
+            Self::Story(project) | Self::Dream(project) | Self::Manager(project) => Some(project),
+        }
+    }
+
+    pub fn settings(
+        self,
+        config: &'a Config,
+        temporary: &'a Path,
+    ) -> (String, &'a str, Option<&'a str>, &'a Path, Duration) {
+        let agents = &config.agents;
+        let worker_timeout = Duration::from_secs(config.orchestrator.worker_timeout_seconds);
+        match self {
+            Self::Coordinator(_) => (
+                "coordinator".into(),
+                agents.coordinator(),
+                agents.coordinator_effort.as_deref(),
+                temporary,
+                Duration::from_secs(config.orchestrator.coordinator_timeout_seconds),
+            ),
+            Self::Story(project) | Self::Dream(project) => (
+                project.id.clone(),
+                project.worker(agents),
+                project.worker_effort(agents),
+                &project.repo,
+                worker_timeout,
+            ),
+            Self::Manager(project) => (
+                format!("manager-{}", project.id),
+                project.manager_model(agents),
+                project.manager_effort(agents),
+                &project.repo,
+                worker_timeout,
+            ),
         }
     }
 }
@@ -96,7 +129,7 @@ impl AgentRunner {
     pub async fn validate_cli(&self) -> Result<()> {
         self.config.agents.validate_efforts()?;
         for p in &self.config.projects {
-            p.validate_worker_settings(&self.config.agents)?;
+            p.validate_agent_settings(&self.config.agents)?;
         }
         if self.config.requires_github_token() {
             github::read_token(&self.config.agents.github_token_file)?;
@@ -129,12 +162,12 @@ impl AgentRunner {
         &self,
         invocation: Invocation<'_>,
         prompt: &str,
-        schema: Value,
+        schema: Option<Value>,
         cancel: &CancellationToken,
     ) -> Result<Value> {
         self.config.agents.validate_efforts()?;
         for p in &self.config.projects {
-            p.validate_worker_settings(&self.config.agents)?;
+            p.validate_agent_settings(&self.config.agents)?;
         }
         if self.config.agents.provider == Provider::Claude {
             return crate::claude::invoke(&self.config, invocation, prompt, schema, cancel).await;
@@ -148,24 +181,8 @@ impl AgentRunner {
             .prefix("invocation-")
             .tempdir_in(runtime)?;
         let output = temporary.path().join("result.json");
-        let schema_path = temporary.path().join("schema.json");
-        std::fs::write(&schema_path, serde_json::to_vec(&schema)?)?;
-        let (role, model, effort, cwd, timeout) = match project {
-            Some(p) => (
-                p.id.as_str(),
-                p.worker(&self.config.agents),
-                p.worker_effort(&self.config.agents),
-                p.repo.as_path(),
-                self.config.orchestrator.worker_timeout_seconds,
-            ),
-            None => (
-                "coordinator",
-                self.config.agents.coordinator(),
-                self.config.agents.coordinator_effort.as_deref(),
-                temporary.path(),
-                self.config.orchestrator.coordinator_timeout_seconds,
-            ),
-        };
+        let (role, model, effort, cwd, timeout) =
+            invocation.settings(&self.config, temporary.path());
         let log = log_dir.join(format!("{role}-{}.jsonl", uuid::Uuid::new_v4()));
         let mut cmd = Command::new(&self.config.agents.codex);
         cmd.current_dir(cwd)
@@ -185,11 +202,15 @@ impl AgentRunner {
                 model,
                 "-C",
             ])
-            .arg(cwd)
-            .arg("--output-schema")
-            .arg(&schema_path)
-            .arg("-o")
-            .arg(&output);
+            .arg(cwd);
+        if let Some(schema) = &schema {
+            let schema_path = temporary.path().join("schema.json");
+            std::fs::write(&schema_path, serde_json::to_vec(schema)?)?;
+            cmd.arg("--output-schema")
+                .arg(schema_path)
+                .arg("-o")
+                .arg(&output);
+        }
         for setting in ["features.multi_agent=false", "features.hooks=false"] {
             cmd.args(["-c", setting]);
         }
@@ -295,15 +316,9 @@ impl AgentRunner {
         }
         cmd.arg("-");
         tracing::info!(role, model, configured_effort=effort.unwrap_or("inherited/default"), log=%log.display(), "agent starting");
-        let result = process::run(
-            cmd,
-            prompt,
-            Duration::from_secs(timeout),
-            cancel,
-            Some(&log),
-        )
-        .await
-        .with_context(|| format!("{role}: agent failed; inspect {}", log.display()))?;
+        let result = process::run(cmd, prompt, timeout, cancel, Some(&log))
+            .await
+            .with_context(|| format!("{role}: agent failed; inspect {}", log.display()))?;
         ensure!(
             result.code == 0,
             "{role}: Codex exited {}; inspect {}",
@@ -321,6 +336,9 @@ impl AgentRunner {
             completed |= event["type"] == "turn.completed";
         }
         ensure!(completed, "{role}: Codex did not complete its turn");
+        if schema.is_none() {
+            return Ok(Value::Null);
+        }
         let bytes = std::fs::read(&output).context("agent did not produce a structured result")?;
         serde_json::from_slice(&bytes).context("invalid agent result")
     }
@@ -378,8 +396,11 @@ impl AgentRunner {
                         match vaultite::deliver(&config, p, completion, target, timeout, cancel)
                             .await
                         {
-                            Ok(()) => {
+                            Ok(recorded) => {
                                 native.acknowledged.push(completion.id.clone());
+                                if recorded {
+                                    native.recorded.push(completion.id.clone());
+                                }
                                 Reason::Occupied
                             }
                             Err(error) => {
@@ -495,7 +516,7 @@ impl AgentRunner {
             self.invoke(
                 Invocation::Coordinator(&projects),
                 &prompt,
-                model::coordination_schema(),
+                Some(model::coordination_schema()),
                 cancel,
             )
             .await?,
@@ -519,6 +540,7 @@ impl AgentRunner {
         result.notes.extend(native.notes);
         result.observations.extend(native.observations);
         result.acknowledged.extend(native.acknowledged);
+        result.recorded.extend(native.recorded);
         result.cancel.extend(native.cancel);
         Ok(result)
     }
@@ -529,13 +551,13 @@ impl AgentRunner {
         assignment: &Assignment,
         cancel: &CancellationToken,
     ) -> Result<Report> {
-        project.validate_worker_settings(&self.config.agents)?;
+        project.validate_agent_settings(&self.config.agents)?;
         let prompt = worker_prompt(project, assignment)?;
         let report: Report = serde_json::from_value(
             self.invoke(
                 Invocation::Story(project),
                 &prompt,
-                model::report_schema(),
+                Some(model::report_schema()),
                 cancel,
             )
             .await?,
@@ -549,6 +571,16 @@ impl AgentRunner {
             verify_local_commit(project, commit, cancel).await?;
         }
         Ok(report)
+    }
+
+    pub(crate) async fn manage(&self, project: &Project, cancel: &CancellationToken) -> Result<()> {
+        let prompt = project
+            .manager_prompt
+            .as_deref()
+            .context("manager prompt is missing")?;
+        self.invoke(Invocation::Manager(project), prompt, None, cancel)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn dream(
@@ -585,7 +617,7 @@ impl AgentRunner {
             self.invoke(
                 Invocation::Dream(project),
                 &prompt,
-                model::dream_report_schema(),
+                Some(model::dream_report_schema()),
                 cancel,
             )
             .await?,

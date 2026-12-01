@@ -827,3 +827,37 @@ fn project_worker_settings_inherit_independently_and_validate() {
         }
     }
 }
+
+#[test]
+fn manager_configuration_inherits_coordinator_settings_and_keeps_prompt_private() {
+    let project = "[agents]\nprovider='claude'\ncoordinator='custom-coordinator'\ncoordinator_effort='low'\nworker_effort='high'\n[[projects]]\nid='p'\nrepo='/tmp'\nappflowy_page='Stories'\nmode='master'\nbase_branch='main'\n";
+    for (settings, model, effort) in [
+        ("", "custom-coordinator", "low"),
+        ("manager_model='sonnet'", "sonnet", "low"),
+        ("manager_effort='medium'", "custom-coordinator", "medium"),
+    ] {
+        let config: Config = toml::from_str(&format!(
+            "{project}manager_prompt='Inspect the checkout'\n{settings}"
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        let p = &config.projects[0];
+        assert_eq!(p.manager_prompt.as_deref(), Some("Inspect the checkout"));
+        assert_eq!(p.manager_model(&config.agents), model);
+        assert_eq!(p.manager_effort(&config.agents), Some(effort));
+        assert!(
+            serde_json::to_value(p)
+                .unwrap()
+                .get("manager_prompt")
+                .is_none()
+        );
+    }
+    for (field, invalid) in [
+        ("manager_prompt", "  "),
+        ("manager_model", "gpt-6-luna"),
+        ("manager_effort", "minimal"),
+    ] {
+        let config: Config = toml::from_str(&format!("{project}{field}='{invalid}'")).unwrap();
+        assert!(config.validate().unwrap_err().to_string().contains(field));
+    }
+}

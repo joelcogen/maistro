@@ -12,10 +12,11 @@ const reasons = {
   read_failed: 'Board read failed', ambiguous_board: 'Board could not be resolved uniquely', incomplete_read: 'Board read incomplete',
   claim_failed: 'Could not confirm a story claim', requirements_blocked: 'Story requirements blocked', update_failed: 'Board result update failed', work_selected: 'Work selected'
 };
-const states = { active: 'Worker active', dreaming: 'Dreaming', pending_update: 'Result waiting for board', idle: 'Idle', disabled: 'Disabled', stopping: 'Worker stopping', reading_boards: 'Coordinating' };
-const activityColors = { active: 'green', dreaming: 'purple', stopping: 'green', reading_boards: 'green', pending_update: 'yellow' };
+const states = { active: 'Worker active', dreaming: 'Dreaming', managing: 'Manager running', pending_update: 'Result waiting for board', idle: 'Idle', disabled: 'Disabled', stopping: 'Worker stopping', reading_boards: 'Coordinating' };
+const activityColors = { active: 'green', dreaming: 'purple', managing: 'purple', stopping: 'green', reading_boards: 'green', pending_update: 'yellow' };
 const failedBoardActions = new Set(['read_failed', 'claim_failed', 'update_failed']);
 const pendingDreams = new Set();
+const pendingManagers = new Set();
 let lastSnapshot;
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -93,27 +94,27 @@ function agentRow(name, activity, enabled = true) {
   row.append(card);
   return row;
 }
-async function requestDream(id) {
-  if (pendingDreams.has(id)) return;
-  pendingDreams.add(id);
-  const feedback = document.getElementById('dream-feedback');
+async function requestAction(id, action, pending, messages) {
+  if (pending.has(id)) return;
+  pending.add(id);
+  const feedback = document.getElementById(`${action}-feedback`);
   feedback.className = 'small mb-2 text-secondary';
-  feedback.textContent = `Checking dream eligibility for ${id}…`;
+  feedback.textContent = messages.pending;
   render(lastSnapshot);
   try {
-    const response = await fetch('api/dream', {
+    const response = await fetch(`api/${action}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       referrerPolicy: 'same-origin',
       body: JSON.stringify({ project_id: id })
     });
     if (!response.ok) throw new Error(await response.text());
     feedback.className = 'small mb-2 text-secondary';
-    feedback.textContent = `Dreaming started for ${id}.`;
+    feedback.textContent = messages.started;
   } catch (error) {
     feedback.className = 'small mb-2 text-danger-emphasis';
-    feedback.textContent = `Could not start dreaming for ${id}. ${error.message}`;
+    feedback.textContent = `${messages.failed} ${error.message}`;
   } finally {
-    pendingDreams.delete(id);
+    pending.delete(id);
     render(lastSnapshot);
   }
 }
@@ -123,14 +124,33 @@ function projectCard(project) {
   heading.append(element('h3', project.id, 'card-title mb-0'));
   const actions = element('div', undefined, 'd-flex flex-wrap gap-2');
   if (project.enabled) {
+    const busy = project.worker.state !== 'idle' || project.manager?.state === 'managing'
+      || pendingDreams.has(project.id) || pendingManagers.has(project.id);
     const checking = pendingDreams.has(project.id);
     const dream = element('button', checking ? 'Checking…' : 'Dream now', 'btn btn-sm btn-outline-primary');
     dream.type = 'button';
-    dream.disabled = checking || project.worker.state !== 'idle';
+    dream.disabled = busy;
     dream.dataset.statusFocus = JSON.stringify([project.id, 'dream']);
     dream.setAttribute('aria-label', `Dream now for ${project.id}`);
-    dream.addEventListener('click', () => requestDream(project.id));
+    dream.addEventListener('click', () => requestAction(project.id, 'dream', pendingDreams, {
+      pending: `Checking dream eligibility for ${project.id}…`,
+      started: `Dreaming started for ${project.id}.`,
+      failed: `Could not start dreaming for ${project.id}.`
+    }));
     actions.append(dream);
+    if (project.manager) {
+      const manager = element('button', pendingManagers.has(project.id) ? 'Starting…' : 'Run manager', 'btn btn-sm btn-outline-primary');
+      manager.type = 'button';
+      manager.disabled = busy;
+      manager.dataset.statusFocus = JSON.stringify([project.id, 'manager']);
+      manager.setAttribute('aria-label', `Run manager for ${project.id}`);
+      manager.addEventListener('click', () => requestAction(project.id, 'manager', pendingManagers, {
+        pending: `Starting manager for ${project.id}…`,
+        started: `Manager started for ${project.id}.`,
+        failed: `Could not start the manager for ${project.id}.`
+      }));
+      actions.append(manager);
+    }
   }
   if (project.board_url) {
     const board = link('Open board', project.board_url, 'btn btn-sm btn-outline-secondary', [project.id, 'board']);
@@ -149,6 +169,7 @@ function projectCard(project) {
   }
   body.append(activity);
   if (worker.last_error) body.append(element('p', worker.last_error, 'small text-danger-emphasis mb-2'));
+  if (project.manager?.last_error) body.append(element('p', project.manager.last_error, 'small text-danger-emphasis mb-2'));
   if (project.story) {
     const story = element('p', undefined, 'fw-semibold mb-2');
     story.append(project.story.url
@@ -182,6 +203,7 @@ function render(snapshot) {
   workers.append(agentRow('Coordinator', snapshot.coordinator));
   for (const project of snapshot.projects) {
     workers.append(agentRow(project.id, project.worker, project.enabled));
+    if (project.manager) workers.append(agentRow(`${project.id} manager`, project.manager, project.enabled));
   }
   document.getElementById('uptime').textContent = `Uptime ${duration(snapshot.uptime_seconds)}`;
   daemon.replaceChildren(workers,

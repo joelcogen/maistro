@@ -383,6 +383,27 @@ for what triggers work or stops it, and
 [delivery overrides](HOW_IT_WORKS.md#project-modes-and-delivery) for how disabling
 Review affects PR requests.
 
+## Manager prompt
+
+Set `manager_prompt` on a project to run a prompt when its story queue drains.
+Maistro runs it in the project's checkout after a story reaches Review, Done,
+or Blocked and a fresh board read shows no Ready or In Progress stories.
+The [dashboard](#dashboard) also offers **Run manager** for configured projects.
+
+Add these settings to the existing `[[projects]]` entry:
+
+```toml
+manager_prompt = """
+Check the latest changes and report any follow-up.
+"""
+# manager_model = "gpt-6-luna"
+# manager_effort = "medium"
+```
+
+Omit either override to inherit the corresponding coordinator setting from
+`[agents]`. The manager uses the same provider and effort values. Keep secrets
+out of the prompt. See [manager runs](HOW_IT_WORKS.md#manager-runs) for scheduling.
+
 ## Dreams
 
 Put UTF-8 Markdown instructions in `dreams/` at the root of a project's checkout.
@@ -480,6 +501,9 @@ enabled project's card to request a phase without waiting for the schedule. Mais
 checks the board and reports whether the phase started or why it was rejected.
 **Dream now** also works when the dashboard is served through a private reverse proxy.
 The usual [dream conditions](HOW_IT_WORKS.md#daily-dream-phases) still apply.
+
+Use **Run manager** to start a configured project's manager when its checkout is
+idle. The action is available without waiting for the story queue to drain.
 
 See [dashboard data and counts](HOW_IT_WORKS.md#status-page-and-counts) for how
 Maistro updates the dashboard and what stale counts mean.

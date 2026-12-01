@@ -76,6 +76,9 @@ impl Fixture {
             projects.push(Project {
                 worker: None,
                 worker_effort: None,
+                manager_prompt: None,
+                manager_model: None,
+                manager_effort: None,
                 id,
                 repo,
                 appflowy_page: Some(format!("board-{i}")),
@@ -230,13 +233,16 @@ impl Fixture {
             .to_string();
     }
     async fn request_dream(&self, id: &str) -> (u16, String) {
+        self.request_action("dream", id).await
+    }
+    async fn request_action(&self, action: &str, id: &str) -> (u16, String) {
         let response = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap()
             .post(format!(
-                "http://127.0.0.1:{}/api/dream",
+                "http://127.0.0.1:{}/api/{action}",
                 self.config.status.port
             ))
             .header("Content-Type", "application/json")
@@ -326,6 +332,139 @@ impl Fixture {
         if let Err(e) = result {
             panic!("engine failed: {e:#}; events: {:?}", self.events());
         }
+    }
+}
+
+#[tokio::test]
+async fn managers_run_once_per_project_after_review_done_or_blocked_drains_its_queue() {
+    let mut f = Fixture::new(&[Mode::Pr, Mode::Master, Mode::Master]);
+    let prompt = "Manager fixture\nCheck the project.\n";
+    for project in &mut f.config.projects {
+        project.manager_prompt = Some(prompt.into());
+    }
+    fs::write(
+        f.temp.path().join("manager-settings.json"),
+        json!({
+            "p0": [prompt, "gpt-6-luna", null],
+            "p1": [prompt, "gpt-6-luna", null],
+            "p2": [prompt, "gpt-6-luna", null]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.touch("block-worker-p1");
+    f.touch("queued-ready-p2");
+    f.touch("hold-next-story");
+    let (cancel, job) = f.start();
+    let manager_starts = |id: &str| {
+        f.events()
+            .iter()
+            .filter(|e| e["kind"] == "manager_start" && e["project"] == id)
+            .count()
+    };
+    assert!(
+        f.wait(|| manager_starts("p0") == 1
+            && manager_starts("p1") == 1
+            && f.board()["p2"]["id"] == "next-story")
+            .await,
+        "{:?}",
+        f.events()
+    );
+    assert_eq!(f.board()["p0"]["status"], "Review");
+    assert_eq!(f.board()["p1"]["status"], "Blocked");
+    assert_eq!(manager_starts("p2"), 0);
+    fs::remove_file(f.temp.path().join("hold-next-story")).unwrap();
+    assert!(
+        f.wait(|| manager_starts("p2") == 1).await,
+        "{:?}",
+        f.events()
+    );
+    assert_eq!(f.board()["p2"]["status"], "Done");
+    assert!(
+        f.wait(|| f
+            .events()
+            .iter()
+            .filter(|e| e["kind"] == "manager_finish")
+            .count()
+            == 3)
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    for id in ["p0", "p1", "p2"] {
+        assert_eq!(manager_starts(id), 1);
+    }
+    f.status("p0", "Done");
+    assert!(f.wait(|| manager_starts("p0") == 2).await);
+    f.stop(cancel, job).await;
+}
+
+#[tokio::test]
+async fn manual_manager_uses_project_settings_and_excludes_other_repository_work() {
+    for claude in [false, true] {
+        let mut f = Fixture::new(&[Mode::Master, Mode::Master]);
+        if claude {
+            f.claude();
+        }
+        f.manual_dreams();
+        f.status("p0", "Done");
+        f.status("p1", "Backlog");
+        f.config.agents.coordinator_effort = Some("low".into());
+        fs::write(f.temp.path().join("efforts.json"), r#"["low",null]"#).unwrap();
+        let prompt = "Manager fixture\nDo a manual check.\n";
+        let project = &mut f.config.projects[0];
+        project.manager_prompt = Some(prompt.into());
+        project.manager_model = Some("custom-manager".into());
+        project.manager_effort = Some("high".into());
+        fs::write(
+            f.temp.path().join("manager-settings.json"),
+            json!({"p0": [prompt, "custom-manager", "high"]}).to_string(),
+        )
+        .unwrap();
+        f.touch("hold-manager-p0");
+        let (cancel, job) = f.start();
+        assert!(
+            f.wait(|| f.events().iter().any(|e| e["kind"] == "coordinator_read"))
+                .await
+        );
+        assert_eq!(f.request_action("manager", "missing").await.0, 404);
+        assert_eq!(f.request_action("manager", "p1").await.0, 409);
+        assert!(!f.events().iter().any(|e| e["kind"] == "manager_start"));
+        let mut response = f.request_action("manager", "p0").await;
+        if response.0 == 409 {
+            // The startup pass observed Done before releasing the checkout.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            response = f.request_action("manager", "p0").await;
+        }
+        assert_eq!(response.0, 202, "{response:?}");
+        assert!(
+            f.wait(|| f.events().iter().any(|e| e["kind"] == "manager_start"))
+                .await
+        );
+        let snapshot = f.status_snapshot().await;
+        assert_eq!(snapshot["projects"][0]["manager"]["state"], "managing");
+        assert_eq!(
+            snapshot["projects"][0]["manager"]["configured_effort"],
+            "high"
+        );
+        assert!(!snapshot.to_string().contains("Do a manual check"));
+        assert_eq!(f.request_action("manager", "p0").await.0, 409);
+        assert_eq!(f.request_dream("p0").await.0, 409);
+        f.status("p0", "Ready");
+        f.status("p1", "Ready");
+        assert!(f.wait(|| f.board()["p1"]["status"] == "Done").await);
+        assert_eq!(f.board()["p0"]["status"], "Ready");
+        fs::remove_file(f.temp.path().join("hold-manager-p0")).unwrap();
+        assert!(f.wait(|| f.board()["p0"]["status"] == "Done").await);
+        assert!(
+            f.wait(|| f
+                .events()
+                .iter()
+                .filter(|e| e["kind"] == "manager_finish")
+                .count()
+                == 2)
+                .await
+        );
+        f.stop(cancel, job).await;
     }
 }
 

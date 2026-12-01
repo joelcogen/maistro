@@ -1,12 +1,15 @@
 use crate::{
     agent::AgentRunner,
     config::{Config, Mode},
-    dream::{self, Dream, Dreams},
+    dream::{Dream, Dreams},
     github,
     model::{Assignment, Completion, Coordination, Outcome, Report, Snapshot, StoryRef},
     poll, process,
     schedule::Schedule,
-    status::{self, Counts, DreamRejection, DreamRequest, Status},
+    status::{
+        self, Counts, DreamRejection, DreamRequest, ManagerRejection, ManagerRequest, Reason,
+        Status,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
@@ -118,6 +121,25 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct ManagerTrigger {
+    previous_counts: Option<Counts>,
+    awaiting_drain: bool,
+}
+
+impl ManagerTrigger {
+    fn observe(&mut self, counts: Option<Counts>, recorded_terminal: bool) {
+        self.awaiting_drain |= recorded_terminal;
+        if let Some(counts) = counts
+            && let Some(previous) = self.previous_counts.replace(counts)
+        {
+            self.awaiting_drain |= counts.review > previous.review
+                || counts.done > previous.done
+                || counts.blocked > previous.blocked;
+        }
+    }
+}
+
 pub struct Engine {
     pub config: Config,
     pub agents: AgentRunner,
@@ -208,6 +230,8 @@ impl Engine {
         let (published, receiver) = tokio::sync::watch::channel(Arc::new(diagnostics.snapshot()));
         let (request_sender, mut dream_requests) =
             tokio::sync::mpsc::channel(self.config.projects.len());
+        let (manager_sender, mut manager_requests) =
+            tokio::sync::mpsc::channel(self.config.projects.len());
         let mut server = JoinSet::new();
         if self.config.status.enabled {
             let listener = status::bind(self.config.status.port).await?;
@@ -216,6 +240,7 @@ impl Engine {
                 listener,
                 receiver,
                 request_sender,
+                manager_sender,
                 stop.child_token(),
             ));
         }
@@ -223,6 +248,14 @@ impl Engine {
         status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut workers = JoinSet::new();
         let mut dream_workers = JoinSet::new();
+        let mut manager_workers = JoinSet::new();
+        let mut manager_triggers: BTreeMap<_, _> = self
+            .config
+            .projects
+            .iter()
+            .filter(|p| p.enabled && p.manager_prompt.is_some())
+            .map(|p| (p.id.clone(), ManagerTrigger::default()))
+            .collect();
         let notification = self
             .config
             .orchestrator
@@ -354,6 +387,25 @@ impl Engine {
                         }
                     }
                     _ = notifications.join_next(), if !notifications.is_empty() => {},
+                    Some(ManagerRequest { project_id: id, reply }) = manager_requests.recv(), if self.config.status.enabled => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let rejection = match self.config.projects.iter().find(|p| p.id == id) {
+                            None => ManagerRejection::UnknownProject,
+                            Some(p) if !p.enabled => ManagerRejection::Disabled,
+                            Some(p) if p.manager_prompt.is_none() => ManagerRejection::NotConfigured,
+                            Some(_) if schedule.is_paused(&id) || state.busy(&id)
+                                || (!coordinator.is_empty() && pass.contains_key(&id))
+                                || requested_dreams.contains_key(&id) => ManagerRejection::Busy,
+                            Some(project) => {
+                                self.start_manager(project, &mut schedule, &mut diagnostics, &mut manager_workers, &stop);
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                        };
+                        let _ = reply.send(Err(rejection));
+                    }
                     Some(DreamRequest { project_id: id, reply }) = dream_requests.recv(), if self.config.status.enabled => {
                         if reply.is_closed() {
                             continue;
@@ -385,10 +437,21 @@ impl Engine {
                                     .filter(|c| update.acknowledged.contains(&c.id) || update.cancel.contains(&c.story))
                                     .map(|c| c.story.project_id.clone()).collect();
                                 let mut dream_starts = Vec::new();
+                                let mut manager_starts = Vec::new();
                                 let now = Local::now().naive_local();
                                 let minute = dreams.scheduled_minute(now);
                                 for (id, generation) in &pass {
                                     let manual = manual_pass.remove(id).filter(|reply| !reply.is_closed());
+                                    let counts = update.board_counts(id);
+                                    let has_assignment = update.assignments.iter().any(|a| &a.project_id == id);
+                                    let current = schedule.is_current(id, *generation);
+                                    let recorded_terminal = state.pending.get(id).is_some_and(|c| update.recorded.contains(&c.id))
+                                        || (counts.is_some() && update.observations.iter().any(|read| {
+                                            &read.project_id == id && read.reason == Reason::RequirementsBlocked
+                                        }));
+                                    if let Some(trigger) = manager_triggers.get_mut(id) {
+                                        trigger.observe(counts, recorded_terminal);
+                                    }
                                     if update.retry_projects.contains(id) {
                                         schedule.retry(id, interval);
                                         if let Some(reply) = manual {
@@ -397,12 +460,27 @@ impl Engine {
                                         continue;
                                     }
                                     schedule.acknowledge(id, *generation);
+                                    if let Some(trigger) = manager_triggers.get_mut(id)
+                                        && trigger.awaiting_drain
+                                    {
+                                        if recorded_terminal || counts.is_none() {
+                                            // Observations may precede the terminal write. Read again before dispatch.
+                                            schedule.wake(id);
+                                            if counts.is_none() {
+                                                schedule.retry(id, interval);
+                                            }
+                                        } else if current && !state.busy(id) && !has_assignment
+                                            && counts.is_some_and(Counts::queue_empty)
+                                        {
+                                            manager_starts.push(id.clone());
+                                        }
+                                    }
                                     let scheduled = minute.is_some() && dream_pass.get(id).copied() == minute;
                                     if manual.is_none() && !scheduled {
                                         continue;
                                     }
-                                    let queue = dream::empty_queue(&update, id);
-                                    let reason = if queue == Some(false) || update.assignments.iter().any(|a| &a.project_id == id) {
+                                    let queue = counts.map(Counts::queue_empty);
+                                    let reason = if queue == Some(false) || has_assignment {
                                         DreamRejection::StoriesQueued
                                     } else if state.busy(id) {
                                         DreamRejection::Busy
@@ -419,7 +497,18 @@ impl Engine {
                                     }
                                 }
                                 self.apply(update, &mut state, &mut workers, &stop, &mut diagnostics)?;
+                                for id in manager_starts {
+                                    manager_triggers.get_mut(&id).unwrap().awaiting_drain = false;
+                                    let project = self.config.projects.iter().find(|p| p.id == id).unwrap();
+                                    self.start_manager(project, &mut schedule, &mut diagnostics, &mut manager_workers, &stop);
+                                }
                                 for (id, manual) in dream_starts {
+                                    if schedule.is_paused(&id) {
+                                        if let Some(reply) = manual {
+                                            let _ = reply.send(Err(DreamRejection::Busy));
+                                        }
+                                        continue;
+                                    }
                                     let project = self.config.projects.iter().find(|p| p.id == id).unwrap().clone();
                                     // The instructions may have changed while the coordinator was reading the board.
                                     let phase = match dreams.prepare(&project, now.date()) {
@@ -492,6 +581,17 @@ impl Engine {
                         diagnostics.dream_finished(&id, result?);
                         schedule.resume(&id);
                     }
+                    outcome = manager_workers.join_next(), if !manager_workers.is_empty() => {
+                        let (id, result) = outcome.context("manager disappeared")??;
+                        if let Err(error) = &result {
+                            if error.downcast_ref::<process::UnconfirmedTermination>().is_some() {
+                                return Err(result.unwrap_err());
+                            }
+                            tracing::warn!(project=%id, error=%format!("{error:#}"), "manager failed");
+                        }
+                        diagnostics.manager_finished(&id, result.is_ok());
+                        schedule.resume(&id);
+                    }
                     observation = poll_results.recv(), if !polls.is_empty() => {
                         if let Some((id, observation)) = observation {
                             match observation {
@@ -525,6 +625,9 @@ impl Engine {
         while let Some(outcome) = dream_workers.join_next().await {
             record_shutdown(outcome.map(|(_, result)| result.map(|_| ())), &mut result);
         }
+        while let Some(outcome) = manager_workers.join_next().await {
+            record_shutdown(outcome.map(|(_, result)| result), &mut result);
+        }
         while let Some(outcome) = coordinator.join_next().await {
             record_shutdown(outcome.map(|update| update.map(|_| ())), &mut result);
         }
@@ -541,6 +644,26 @@ impl Engine {
         tracing::info!("maistro stopped; story sources will drive recovery on next start");
         result
     }
+
+    fn start_manager(
+        &self,
+        project: &crate::config::Project,
+        schedule: &mut Schedule,
+        diagnostics: &mut Status,
+        workers: &mut JoinSet<(String, Result<()>)>,
+        stop: &CancellationToken,
+    ) {
+        schedule.pause(&project.id);
+        diagnostics.manager_started(&project.id);
+        let project = project.clone();
+        let agents = self.agents.clone();
+        let cancel = stop.child_token();
+        workers.spawn(async move {
+            let result = agents.manage(&project, &cancel).await;
+            (project.id, result)
+        });
+    }
+
     fn apply(
         &self,
         update: Coordination,

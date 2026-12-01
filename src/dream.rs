@@ -1,7 +1,6 @@
 use crate::{
     config::{Config, Project},
-    model::{Coordination, Outcome},
-    status::ReadState,
+    model::Outcome,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
@@ -216,18 +215,6 @@ impl Dreams {
         })?;
         Ok(manifest.files)
     }
-}
-
-/// A complete read from this pass is required; missing, duplicate and partial
-/// results cannot establish an empty queue.
-pub(crate) fn empty_queue(update: &Coordination, id: &str) -> Option<bool> {
-    let mut matches = update.observations.iter().filter(|o| o.project_id == id);
-    let observation = matches.next()?;
-    if observation.read != ReadState::Complete || matches.next().is_some() {
-        return None;
-    }
-    let counts = observation.counts?;
-    Some(counts.ready == 0 && counts.in_progress == 0)
 }
 
 #[derive(Deserialize)]
