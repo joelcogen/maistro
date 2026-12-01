@@ -1,5 +1,9 @@
 # How Maistro works
 
+The coordinator selects Ready stories, recovers interrupted work, and records
+worker results. Polling tells it when to check each source. An idle project can
+run a [daily dream phase](#daily-dream-phases).
+
 See the README to [install and configure Maistro](README.md#install-and-configure)
 and [run the service](README.md#start-stop-and-logs).
 
@@ -29,9 +33,47 @@ PR or branch mentions in requirements keep the project default unless they
 explicitly request a different delivery mode or branch. The coordinator fixes
 the mode before assigning the story and uses the success status for that mode.
 
-A blocked result goes to Blocked. The coordinator preserves human status changes,
-uses completion markers to avoid duplicate comments, and reads back its comments
-and status updates before acknowledging delivery.
+See [story behavior and recovery](#story-behavior-and-recovery) for how Maistro
+records results and resumes work after a restart.
+
+## Story behavior and recovery
+
+- Ready authorizes new work. The coordinator honors dependencies and priority and
+  gathers the full story body, human comments and linked references.
+- Interrupted In Progress stories take priority over new work. Workers inspect
+  existing changes, commits, remote branches and PRs, preserve unrelated changes,
+  and reuse completed work.
+- Moving an active story out of In Progress stops its worker once Maistro
+  verifies the change. Maistro preserves files, commits, PRs, and the status
+  you chose. Archiving a Shortcut or Vaultite story also stops its worker,
+  even when Cancelled is disabled. Requirement edits take effect on the next
+  assignment.
+- Worker failures or unresolved obstacles become Blocked with an explanation.
+  Resolve the obstacle and move the story to Ready to retry.
+- Completed results remain in memory and occupy the project until the coordinator
+  confirms the source update or observes a user status change. Other projects
+  continue.
+
+Maistro reads back the result comment and status before acknowledging a write.
+Completion markers let it retry without duplicating comments.
+
+Cancellation checks pause while the source is unavailable. A push already in
+progress can finish before Maistro detects the status change.
+
+The same rules apply if you [change the status labels](README.md#story-statuses).
+
+One global coordinator pass combines pending projects while polling and workers
+continue. It records the changes observed before it starts and handles changes
+that arrive during the pass on the next one. Worker completion, failure,
+cancellation completion, and result acknowledgement also wake coordination.
+Failed or incomplete coordination and unacknowledged results retry after the
+polling interval for that project.
+
+Restart clears assignments and pending results from memory. Maistro uses the
+source and repository to recover work, including when it stopped after Git
+delivery and before a source update. Human edits can race with reads and status
+writes. Run one daemon per board, even across separate clones. Agents verify
+claims and delivery. Rust validates responses and enforces one worker per project.
 
 ## GitHub authentication
 
@@ -42,24 +84,7 @@ foreground and service runs. Process-scoped Git settings authenticate
 `ssh://git@github.com/` remotes to HTTPS. Saved remotes and global Git settings stay
 intact. `gh` authenticates through `GH_TOKEN`. Other Git hosts use their existing
 authentication. Workers for local-only projects run without GitHub credentials.
-
-## Custom agent prompts
-
-Maistro reads [custom agent prompts](README.md#custom-agent-prompts) for each
-coordinator pass or worker assignment, so edits take effect on the next
-invocation. The coordinator sees instructions labeled by project for the enabled
-projects in its pass. Workers also read `AGENTS.md`. Missing or empty prompt
-files add no instructions. Other read errors stop the invocation and report the
-project and path. Keep secrets out of prompts.
-
-## Configured effort
-
-Agent-start logs and the dashboard show the effort selected from
-[Maistro's configuration](README.md#global-provider-models-and-effort), or
-`inherited/default` when both levels leave it to the CLI. When Maistro passes
-`--effort` to Claude Code, it removes `CLAUDE_CODE_EFFORT_LEVEL` from that
-invocation's environment so the flag takes effect. Otherwise it leaves the
-environment variable in place.
+See [GitHub token setup](README.md#github-token).
 
 ## Agent execution
 
@@ -75,11 +100,29 @@ selected project source for dream workers. Repository and plugin MCP entries are
 excluded. Codex workers use their normal tools, configuration, environment, and
 network with noninteractive permissions and full filesystem access.
 
-## Coordinator and worker access
+### Custom agent prompts
+
+Maistro reads [custom agent prompts](README.md#custom-agent-prompts) for each
+coordinator pass or worker assignment, so edits take effect on the next
+invocation. The coordinator sees instructions labeled by project for the enabled
+projects in its pass. Workers also read `AGENTS.md`. Missing or empty prompt
+files add no instructions. Other read errors stop the invocation and report the
+project and path. Keep secrets out of prompts.
+
+### Configured effort
+
+Agent-start logs and the dashboard show the effort selected from
+[Maistro's configuration](README.md#global-provider-models-and-effort), or
+`inherited/default` when both levels leave it to the CLI. When Maistro passes
+`--effort` to Claude Code, it removes `CLAUDE_CODE_EFFORT_LEVEL` from that
+invocation's environment so the flag takes effect. Otherwise it leaves the
+environment variable in place.
+
+### Coordinator and worker access
 
 Each source uses the configured MCP connection. The coordinator uses scoped
 AppFlowy or Shortcut tools for status and comment writes. For Vaultite, Rust
-supplies a Kanban snapshot for story selection and uses the local MCP connection
+supplies a Kanban snapshot for story selection and uses the configured connection
 to apply and verify updates. Rust keeps the Vaultite connection and its file
 tools outside agent invocations.
 
@@ -127,10 +170,11 @@ stories. Active work, pending results, and new assignments take precedence. A
 project with work queued can become eligible later that day. Incomplete reads
 retry on the usual coordination schedule.
 
-The dashboard's **Dream now** button requests a phase for one project via
-`POST /api/dream`. The request skips the configured start time and uses a new
-coordination pass to check the project's board or workflow. The daily limit and
-input requirements apply. A rejected request leaves no pending manual phase.
+The [dashboard's Dream now button](README.md#dashboard) requests a phase for one
+project via `POST /api/dream`. The request skips the configured start time and
+uses a new coordination pass to check the project's board or workflow. The daily
+limit and input requirements apply. A rejected request leaves no pending manual
+phase.
 
 The phase holds the project's worker slot until all of its dreams finish. Polling
 continues. Maistro handles newly queued stories in a fresh coordinator pass after
@@ -158,89 +202,9 @@ configured base on the GitHub push remote. It reuses that PR or opens one if
 `dreams` is ahead of the base. The worker slot stays occupied until publication
 finishes. Maistro logs the PR URL or any publication error privately.
 
-## Shortcut polling
+## Polling
 
-Maistro can poll through the [read-only Shortcut API](README.md#read-only-api-polling-recommended)
-or through the configured MCP connection.
-
-### Shortcut API polling
-
-The poller resolves the workflow and validates its state labels and IDs. To avoid
-timeouts on the workflow-wide endpoint, it reads
-`GET /api/v4/{workspace}/workflow-states/{state-id}/stories` for every state,
-including states outside Maistro's mapping. It requests compact fields, excludes
-archived stories, and follows every page. Duplicate story IDs, stories outside
-the expected workflow or state, or a changed state list invalidate the read.
-The poller compares two complete workflow scans to catch changes during the
-read. Errors name the endpoint and distinguish timeouts from connection
-failures. Credentials and cursor values stay out of logs.
-
-Changes to story metadata or membership wake the coordinator. The poller also
-checks comments, checklist items, story links, and linked story statuses for
-Ready, In Progress, and Blocked stories, even when the parent story's `updated_at`
-timestamp stays the same. The coordinator reads linked documents when it handles
-a story. Edits to those documents alone do not wake it.
-
-Before each coordination pass Rust obtains a fresh compact workflow snapshot and
-supplies it directly to the agent. MCP workflow/state/workspace enumeration tools
-are disabled when a connection serves only API-configured projects in that pass.
-When sharing a connection with a legacy project, the coordinator is instructed
-to use the supplied API snapshot for the API-configured project. The agent still
-uses MCP for story requirements, comments, linked documents, active story and
-pending result checks, and verified writes. If an API read is incomplete, Maistro
-retries without assigning, cancelling, acknowledging, or writing stories in
-that project. Other projects can continue.
-Credentials are never included in prompts or dashboard data.
-
-### Shortcut scheduling
-
-With API polling, `poll_interval_seconds` controls the delay between Rust polls.
-Worker completion and retries can also wake coordination. Failed polls retain
-the last complete fingerprint; unchanged successful polls do not erase a pending
-retry or worker-completion event. Polling remains active while workers run so
-archiving or moving a story can trigger cancellation checks. The coordinator
-verifies the current story before acting. Cancellation checks pause while the
-source is unavailable.
-
-Without API polling, the coordinator reads Shortcut through the configured MCP
-connection at each polling interval, including while idle. If the connection
-has no workflow-scoped listing, the coordinator may read the workspace and
-filter the results to the configured workflow. Both setups use the story's
-numeric public ID to identify it across restarts.
-
-## Story behavior and recovery
-
-- Ready authorizes new work. The coordinator honors dependencies and priority and
-  gathers the full story body, human comments and linked references.
-- Interrupted In Progress stories take priority over new work. Workers inspect
-  existing changes, commits, remote branches and PRs, preserve unrelated changes,
-  and reuse completed work.
-- Moving an active story out of In Progress stops its worker when the coordinator
-  observes the change. Files, commits, PRs and the user-selected status are
-  preserved. Archiving a Shortcut or Vaultite story also stops its
-  worker, even when Cancelled is disabled. Requirement edits take effect on the next assignment.
-- Worker failures or unresolved obstacles become Blocked with an explanation.
-  Resolve the obstacle and move the story to Ready to retry.
-- Completed results remain in memory and occupy the project until the coordinator
-  confirms the source update or observes a user status change. Other projects
-  continue.
-
-The same rules apply if you [change the status labels](README.md#story-statuses).
-
-One global coordinator pass combines pending projects while polling and workers
-continue. It records the changes observed before it starts and handles changes
-that arrive during the pass on the next one. Worker completion, failure,
-cancellation completion, and result acknowledgement also wake coordination.
-Failed or incomplete coordination and unacknowledged results retry after the
-polling interval for that project.
-
-Restart clears assignments and pending results from memory. Maistro uses the
-source and repository to recover work, including when it stopped after Git
-delivery and before a source update. Human edits can race with reads and status
-writes. Run one daemon per board, even across separate clones. Agents verify
-claims and delivery. Rust validates responses and enforces one worker per project.
-
-## AppFlowy polling
+### AppFlowy polling
 
 Maistro polls enabled boards over each project's MCP connection.
 `orchestrator.poll_interval_seconds` (default 30) sets the delay between completed
@@ -248,15 +212,12 @@ poll attempts per project. After the first read and coordination pass, an idle
 board waits for a change before calling the coordinator again. Monitored changes
 include Done or Backlog story cells and Maistro's own writes.
 
-The coordinator reads fresh data, checks active-story statuses, authorizes work,
-writes results and decides cancellation. Cancellation usually takes up to one
-polling interval plus a complete board read and coordinator decision. Busy passes,
-large boards, inconsistent reads, failures and timeouts can extend that delay.
-Pollers run independently across projects. Cancellation detection pauses while a
-story source is unavailable. A push underway may finish before cancellation is
-observed.
+Cancellation usually takes up to one polling interval plus a complete board
+read and coordinator decision. Busy passes, large boards, inconsistent reads,
+failures, and timeouts can extend that delay. Pollers run independently across
+projects.
 
-### AppFlowy polling and consistency
+#### AppFlowy polling and consistency
 
 Boards resolve by unique view name/ID (`appflowy_page`) or view ID in an AppFlowy
 URL. Use a URL or ID for ambiguous names. Each project keeps a SHA-256 fingerprint,
@@ -306,19 +267,68 @@ defer acceptance until a stable read. Rejections preserve the last valid
 fingerprint and dirty state. Retries wait the configured interval. Polls are
 bounded by `coordinator_timeout_seconds`, with a 60-second limit per MCP read.
 
-## Vaultite polling and consistency
+### Shortcut polling
 
-Maistro reads the exact `.base` path through the configured Vaultite MCP
-connection and queries its same-named folder for story notes. Changes to
-status or to the body of a Ready or In Progress note wake the project.
-Maistro validates note IDs and complete
-query and file pages. The first In Progress story is the recovery candidate.
-The Base's `story_order`, then path, breaks ties among equally eligible Ready stories.
-Rust handles empty queues,
-active status checks, and completed results without a model call for that project.
+Maistro can poll through the [read-only Shortcut API](README.md#read-only-api-polling-recommended)
+or through the configured MCP connection.
 
-Before applying a proposed claim or blocker, Rust rechecks the Base snapshot.
-Result delivery re-reads the note's status and respects human status changes
-or archiving. A guarded edit updates the note's `status` and appends the result
-under `## Comments` together. Rust reads back the note and uses a completion
-marker to deduplicate retries. See the [Vaultite story template](README.md#vaultite-story-template).
+#### Shortcut API polling
+
+The poller resolves the workflow and validates its state labels and IDs. To avoid
+timeouts on the workflow-wide endpoint, it reads
+`GET /api/v4/{workspace}/workflow-states/{state-id}/stories` for every state,
+including states outside Maistro's mapping. It requests compact fields, excludes
+archived stories, and follows every page. Duplicate story IDs, stories outside
+the expected workflow or state, or a changed state list invalidate the read.
+The poller compares two complete workflow scans to catch changes during the
+read. Errors name the endpoint and distinguish timeouts from connection
+failures. Credentials and cursor values stay out of logs.
+
+Changes to story metadata or membership wake the coordinator. The poller also
+checks comments, checklist items, story links, and linked story statuses for
+Ready, In Progress, and Blocked stories, even when the parent story's `updated_at`
+timestamp stays the same. The coordinator reads linked documents when it handles
+a story. Edits to those documents alone do not wake it.
+
+Before each coordination pass Rust obtains a fresh compact workflow snapshot and
+supplies it directly to the agent. MCP workflow/state/workspace enumeration tools
+are disabled when a connection serves only API-configured projects in that pass.
+When sharing a connection with a legacy project, the coordinator is instructed
+to use the supplied API snapshot for the API-configured project. The agent still
+uses MCP for story requirements, comments, linked documents, active story and
+pending result checks, and verified writes. If an API read is incomplete, Maistro
+retries without assigning, cancelling, acknowledging, or writing stories in
+that project. Other projects can continue.
+Credentials are never included in prompts or dashboard data.
+
+#### Shortcut scheduling
+
+With API polling, `poll_interval_seconds` controls the delay between Rust polls.
+Worker completion and retries can also wake coordination. Failed polls retain
+the last complete fingerprint; unchanged successful polls do not erase a pending
+retry or worker-completion event. Polling remains active while workers run so
+archiving or moving a story can trigger cancellation checks.
+
+Without API polling, the coordinator reads Shortcut through the configured MCP
+connection at each polling interval, including while idle. If the connection
+has no workflow-scoped listing, the coordinator may read the workspace and
+filter the results to the configured workflow. Both setups use the story's
+numeric public ID to identify it across restarts.
+
+### Vaultite polling and consistency
+
+Maistro reads the configured `.base` file through Vaultite MCP and looks for
+story notes in the folder with the same name. Status changes wake the project,
+as do body edits on Ready or In Progress notes. Maistro validates note IDs and
+checks that it read all query and file pages.
+
+Maistro recovers the first In Progress story. For equally eligible Ready
+stories, it sorts by `story_order` and then by path. Rust handles empty queues,
+active status checks, and completed results without a model call for that
+project.
+
+Rust rechecks the Base snapshot before applying a proposed claim or blocker.
+Before recording a result, it reads the note again and respects any status
+change or archive. One guarded edit updates `status` and appends the dated
+result or blocker under `## Comments`. Rust reads back the note to verify the
+edit. See the [Vaultite story template](README.md#vaultite-story-template).

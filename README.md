@@ -5,61 +5,7 @@ Each project takes stories from AppFlowy, Shortcut, or Vaultite. A coordinator
 selects work and records results at the source. Projects run in parallel, with
 one active story per project.
 
-Start with [installation and configuration](#install-and-configure). See
-[How Maistro works](HOW_IT_WORKS.md) for scheduling, delivery, and recovery.
-
-## Project modes
-
-| Mode | Worker responsibility | Successful story status |
-| --- | --- | --- |
-| `pr` | Create/reuse a story branch, implement, test, commit, push, and open/update a PR against `base_branch`. | Review, with PR link |
-| `master` | Implement, test, and commit directly on `base_branch`. Push when a remote is configured. | Done, with commit SHA or link |
-
-`base_branch` can be `main`, `master`, or another branch. You handle CI, merge PRs,
-and move reviewed stories to Done.
-
-Projects use `origin` by default. Set `remote` to the name of another Git remote
-if needed. For local-only story and dream delivery, use these project settings
-and make sure `base_branch` already exists locally.
-
-```toml
-mode = "master"
-remote = false
-```
-
-Maistro tests and commits changes on the local base branch without fetching or
-pushing. See [delivery overrides](HOW_IT_WORKS.md#project-modes-and-delivery) for
-how to request a PR for an individual story and when Maistro can honor it.
-
-## Dreams
-
-Put UTF-8 Markdown instructions in `dreams/` at the root of a project's checkout.
-Maistro runs the `.md` files in alphabetical filename order, one worker invocation
-per file. For symlinks to regular files, Maistro uses the link name for ordering
-and reads the target for instructions. Use prefixes such as `01-` and `02-` to set
-the order.
-
-Dreams can start at `03:00` in the daemon's local timezone by default. Set
-`orchestrator.dream_time` to change the time. See
-[daily dream phases](HOW_IT_WORKS.md#daily-dream-phases) for when Maistro runs
-dreams and how it delivers their changes.
-
-```toml
-[orchestrator]
-dream_time = "03:00" # HH:MM in the daemon's local timezone
-```
-
-To enable the [test pruning](examples/dreams/prune_tests.md),
-[documentation review](examples/dreams/documentation_style.md), and
-[deployment](examples/dreams/deploy.md) examples in a Maistro checkout, create
-these links. Git ignores the local `dreams/` directory.
-
-```sh
-mkdir -p dreams
-ln -s ../examples/dreams/prune_tests.md dreams/01-prune-tests.md
-ln -s ../examples/dreams/documentation_style.md dreams/02-documentation-style.md
-ln -s ../examples/dreams/deploy.md dreams/03-deploy.md
-```
+See [How Maistro works](HOW_IT_WORKS.md) for scheduling, delivery, and recovery.
 
 ## Install and configure
 
@@ -75,11 +21,15 @@ are below. PR projects also need `gh` (GitHub CLI).
 The installer builds the binary, installs the user service, and copies example
 configuration while preserving an existing `config.toml`. Edit
 `~/.config/maistro/config.toml` using [config.example.toml](config.example.toml),
-then start the service as described below.
+then [validate the configuration and start the service](#start-stop-and-logs).
 
 Each project needs a stable ID, a dedicated local Git checkout, one
 [story source](#story-sources), a `mode`, and a `base_branch`. All sources support
 [custom status labels](#story-statuses).
+
+Relative configuration paths resolve from the TOML file's directory. `~/`
+expands from the home directory of the user running Maistro. Restart Maistro to
+apply TOML changes.
 
 Each repository and its linked worktrees must belong to a single project. Maistro
 locks each repository for the daemon's lifetime. Reserve these checkouts for
@@ -119,11 +69,6 @@ Maistro appends each file to its corresponding agent prompt.
   project-specific requirements for the worker's assignment.
 - [maistro-worker.md](examples/maistro-worker.md) shows how to specify local
   checks and repository conventions.
-
-To migrate, remove the obsolete `prompt_file` TOML key and move its contents to
-`maistro-worker.md` in the repository root.
-Other relative configuration paths resolve from the TOML file's directory;
-`~/` expands from HOME. Restart the service to apply TOML changes.
 
 ### Global provider, models and effort
 
@@ -222,6 +167,29 @@ See the [Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
 [structured output guide](https://code.claude.com/docs/en/headless), and
 [MCP configuration guide](https://code.claude.com/docs/en/mcp).
 
+## Project modes
+
+| Mode | Worker responsibility | Successful story status |
+| --- | --- | --- |
+| `pr` | Create/reuse a story branch, implement, test, commit, push, and open/update a PR against `base_branch`. | Review, with PR link |
+| `master` | Implement, test, and commit directly on `base_branch`. Push when a remote is configured. | Done, with commit SHA or link |
+
+`base_branch` can be `main`, `master`, or another branch. You handle CI, merge PRs,
+and move reviewed stories to Done.
+
+Projects use `origin` by default. Set `remote` to the name of another Git remote
+if needed. For local-only story and dream delivery, use these project settings
+and make sure `base_branch` already exists locally.
+
+```toml
+mode = "master"
+remote = false
+```
+
+Maistro tests and commits changes on the local base branch without fetching or
+pushing. See [delivery overrides](HOW_IT_WORKS.md#project-modes-and-delivery) for
+how to request a PR for an individual story and when Maistro can honor it.
+
 ## Story sources
 
 Choose exactly one selector per project. You can mix sources in one daemon.
@@ -267,10 +235,17 @@ a coordinator pass.
 ### Shortcut projects
 
 Select one workflow with `shortcut_workflow` (exact, case-sensitive name),
-`shortcut_workflow_id` (positive integer), or an existing `shortcut_url` workflow
-link. Set exactly one selector; combining selectors is rejected even if they refer
-to the same workflow. Names must be unique in the configured MCP connection's
-workspace; use an ID when names are ambiguous. Numeric-looking names remain names.
+`shortcut_workflow_id` (positive integer), or `shortcut_url` (an existing workflow
+link). Use an ID if the name isn't unique in the MCP connection's workspace.
+Use `shortcut_workflow` for names made up of digits.
+
+#### Shortcut MCP connection
+
+Configure the hosted MCP server at `https://mcp.shortcut.com/mcp` and complete
+OAuth before starting Maistro. Use the same workspace as your workflow. For Codex,
+configure the server in `agents.codex_home`. For Claude Code, use a user-scoped
+entry. Maistro uses this connection for story details and updates with either
+polling setup. Follow [Shortcut's MCP setup](https://www.shortcut.com/help/integrations/mcp-server/).
 
 #### Read-only API polling (recommended)
 
@@ -292,17 +267,11 @@ chmod 600 ~/.config/maistro/shortcut-deecide-token
 # Open the file in your editor and paste the read-only token on one line.
 ```
 
-Add **both** `shortcut_workspace` (the workspace slug from its app URL) and
-`shortcut_token_file` to the project's configuration, alongside its workflow
-selector, as shown below. Paths support `~`; relative paths resolve from the
-configuration file's directory. Each workspace needs its own token; projects in
-one workspace may share a token file. Token files are reopened each read cycle,
-so replacing the token does not require a daemon restart. `maistro validate`
-checks the local file and token format; actual authorization is checked on reads.
-
-Keep the CLI's Shortcut OAuth login configured for the same workspace. Maistro
-uses OAuth for story details and writes. To see how polling works with or without
-an API token, see [Shortcut scheduling](HOW_IT_WORKS.md#shortcut-scheduling).
+Add both `shortcut_workspace` (the workspace slug from its app URL) and
+`shortcut_token_file` to the project's configuration. Projects in the same
+workspace can share a token file. Maistro reopens the file each read cycle, so
+you can replace the token while it runs. `maistro validate` checks the local file
+and token format. Maistro checks authorization when it reads the workflow.
 
 ```toml
 [[projects]]
@@ -317,25 +286,11 @@ shortcut_token_file = "~/.config/maistro/shortcut-deecide-token"
 mcp_server = "shortcut" # Optional; name of this workspace's entry in the selected CLI.
 mode = "pr"
 base_branch = "main"
-
-[projects.statuses]
-backlog = "Backlog"
-ready = "Ready"
-in_progress = "In Progress"
-review = "Review"
-done = "Done"
-blocked = "Blocked"
-cancelled = "Cancelled"
 ```
 
-See [story statuses](#story-statuses) for defaults and optional states.
-
-Configure and authorize the hosted Shortcut MCP in your selected CLI using
-[Shortcut's MCP setup](https://www.shortcut.com/help/integrations/mcp-server/).
-The endpoint is `https://mcp.shortcut.com/mcp` and uses OAuth. For Codex, use
-Maistro's `agents.codex_home`; for Claude, use a user-scoped entry. Maistro uses
-the server's configured name and the CLI's login. Complete authorization before
-starting the service; remote access is checked during operation.
+If your workflow uses different labels, set [story statuses](#story-statuses).
+See [Shortcut polling](HOW_IT_WORKS.md#shortcut-polling) for how Maistro reads
+the workflow with either setup.
 
 ### Vaultite projects
 
@@ -370,10 +325,10 @@ Use an absolute path to the `vau` executable if it is outside the service's PATH
 Set `vaultite_base` to a vault-relative `.base` path, such as
 `"Projects/Service/Stories.base"`. Create a same-named story folder alongside
 the Base, `Projects/Service/Stories` in this example, and filter the story views
-with `file.inFolder("Projects/Service/Stories")`. Use the [Vaultite Base setup prompt](prompts/create-base-vaultite.md)
-to create a Base with the default workflow. The board view groups notes by
-`note.status`. Its `groupOrder` keeps empty lanes visible. Match custom status
-labels with `[projects.statuses]`.
+with `file.inFolder("Projects/Service/Stories")`. The board view groups notes by
+`note.status` and uses `groupOrder` to keep empty lanes visible. Match custom
+labels in [story statuses](#story-statuses). To create a Base with the default
+workflow, use the [Vaultite Base setup prompt](prompts/create-base-vaultite.md).
 
 #### Vaultite story template
 
@@ -402,9 +357,9 @@ The exported CSV opens in a spreadsheet with the correct cell values.
 ## Comments
 ```
 
-Maistro uses `story_order` when present to preserve the Base's story order and
-appends dated results and blockers under Comments. Use a story's ID to reference
-a dependency in the same Base.
+Use a story's ID to reference a dependency in the same Base. See
+[Vaultite polling and consistency](HOW_IT_WORKS.md#vaultite-polling-and-consistency)
+for how Maistro orders stories and records results.
 
 ## Story statuses
 
@@ -427,6 +382,38 @@ See [story behavior and recovery](HOW_IT_WORKS.md#story-behavior-and-recovery)
 for what triggers work or stops it, and
 [delivery overrides](HOW_IT_WORKS.md#project-modes-and-delivery) for how disabling
 Review affects PR requests.
+
+## Dreams
+
+Put UTF-8 Markdown instructions in `dreams/` at the root of a project's checkout.
+Maistro runs the `.md` files in alphabetical filename order, one worker invocation
+per file. For symlinks to regular files, Maistro uses the link name for ordering
+and reads the target for instructions. Use prefixes such as `01-` and `02-` to set
+the order.
+
+By default, scheduled dream phases can start from `03:00` in the daemon's local
+timezone. Set `orchestrator.dream_time` to change the time.
+
+```toml
+[orchestrator]
+dream_time = "03:00" # HH:MM in the daemon's local timezone
+```
+
+To start a phase early, use **Dream now** on the [dashboard](#dashboard).
+See [daily dream phases](HOW_IT_WORKS.md#daily-dream-phases) for eligibility and
+delivery.
+
+To enable the [test pruning](examples/dreams/prune_tests.md),
+[documentation review](examples/dreams/documentation_style.md), and
+[deployment](examples/dreams/deploy.md) examples in a Maistro checkout, create
+these links. Git ignores the local `dreams/` directory.
+
+```sh
+mkdir -p dreams
+ln -s ../examples/dreams/prune_tests.md dreams/01-prune-tests.md
+ln -s ../examples/dreams/documentation_style.md dreams/02-documentation-style.md
+ln -s ../examples/dreams/deploy.md dreams/03-deploy.md
+```
 
 ## Start, stop and logs
 
@@ -483,9 +470,9 @@ enabled = true
 port = 8044
 ```
 
-Open `http://127.0.0.1:8044/`. The server binds only to **127.0.0.1**. It starts
-disabled and defaults to port 8044. A bind failure stops startup with the address
-and OS error. Port binding happens at startup; `validate` checks configuration.
+The dashboard is off by default. Once enabled, open `http://127.0.0.1:8044/`.
+The server binds to `127.0.0.1` and defaults to port `8044`. If it can't bind at
+startup, Maistro stops and reports the address and OS error.
 
 Workers show **Dreaming** while they run a dream phase. Use **Dream now** on an
 enabled project's card to request a phase without waiting for the schedule. Maistro
@@ -500,9 +487,12 @@ Maistro updates the dashboard and what stale counts mean.
 
 Stop the old service, then replace the TOML using the new example. Remove obsolete
 `state_db`, worktree settings, reviewer settings, worker limits, retry budgets,
-Rust `test_commands`, GitHub/CI settings and path/sandbox policies. Put testing
-requirements in each repository's `maistro-worker.md`. Set `mode` and `base_branch`
-explicitly; unknown legacy settings produce a migration error.
+Rust `test_commands`, GitHub/CI settings and path/sandbox policies. Set `mode`
+and `base_branch` explicitly. Unknown legacy settings produce a migration error.
+
+Remove the obsolete `prompt_file` key and copy the old prompt into
+`maistro-worker.md` at the repository root. Put repository-specific test
+requirements there too. See [custom agent prompts](#custom-agent-prompts).
 
 Reconcile old story statuses and preserve unfinished worktrees and branches before
 starting. Point the project at the checkout containing unfinished work, or bring
