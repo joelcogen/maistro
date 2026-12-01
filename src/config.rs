@@ -41,6 +41,7 @@ pub struct Orchestrator {
     pub coordinator_timeout_seconds: u64,
     pub dream_time: String,
     pub runtime_dir: PathBuf,
+    pub notify_url: Option<String>,
 }
 impl Default for Orchestrator {
     fn default() -> Self {
@@ -50,7 +51,26 @@ impl Default for Orchestrator {
             coordinator_timeout_seconds: 300,
             dream_time: "03:00".into(),
             runtime_dir: "~/.local/state/maistro".into(),
+            notify_url: None,
         }
+    }
+}
+
+impl Orchestrator {
+    pub(crate) fn notification_url(&self) -> Result<Option<reqwest::Url>> {
+        self.notify_url
+            .as_deref()
+            .map(|value| {
+                let url = reqwest::Url::parse(value).map_err(|_| {
+                    anyhow::anyhow!("orchestrator.notify_url must be an HTTP(S) URL")
+                })?;
+                ensure!(
+                    matches!(url.scheme(), "http" | "https") && url.has_host(),
+                    "orchestrator.notify_url must be an HTTP(S) URL"
+                );
+                Ok(url)
+            })
+            .transpose()
     }
 }
 
@@ -385,6 +405,7 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.agents.validate_efforts()?;
         crate::dream::parse_time(&self.orchestrator.dream_time)?;
+        self.orchestrator.notification_url()?;
         ensure!(
             self.status.port > 0,
             "status.port must be between 1 and 65535"

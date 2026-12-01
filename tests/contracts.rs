@@ -111,10 +111,30 @@ fn config_resolves_paths_relative_to_config() {
     let loaded = Config::load(&path).unwrap();
     assert_eq!(loaded.projects[0].repo, dir.path().join("repo"));
     assert_eq!(loaded.orchestrator.runtime_dir, dir.path().join("runtime"));
+    assert!(loaded.orchestrator.notify_url.is_none());
     assert_eq!(
         loaded.agents.github_token_file,
         dir.path().join("credentials/github-token")
     );
+}
+
+#[test]
+fn notify_webhook_is_optional_and_validated_without_revealing_the_url() {
+    let config = "[orchestrator]\nnotify_url='WEBHOOK'\n[[projects]]\nid='p'\nrepo='/tmp'\nappflowy_page='Board'\nmode='master'\nbase_branch='main'\nremote=false\n";
+    let valid = "https://push.getnotifyapp.com/notify/device?token=fixture";
+    let loaded: Config = toml::from_str(&config.replace("WEBHOOK", valid)).unwrap();
+    assert_eq!(loaded.orchestrator.notify_url.as_deref(), Some(valid));
+    loaded.validate().unwrap();
+
+    for invalid in [
+        "",
+        "invalid?token=fixture",
+        "ftp://example.test?token=fixture",
+    ] {
+        let loaded: Config = toml::from_str(&config.replace("WEBHOOK", invalid)).unwrap();
+        let error = loaded.validate().unwrap_err().to_string();
+        assert_eq!(error, "orchestrator.notify_url must be an HTTP(S) URL");
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ pub struct Project {
     generation: u64,
     acknowledged: u64,
     internal: bool,
-    retry_at: Instant,
+    retry_at: Option<Instant>,
     periodic: Option<(Duration, Instant)>,
     paused: bool,
 }
@@ -32,7 +32,7 @@ impl Schedule {
                             generation: 1,
                             acknowledged: 0,
                             internal: false,
-                            retry_at: Instant::now(),
+                            retry_at: None,
                             periodic: None,
                             paused: false,
                         },
@@ -72,6 +72,11 @@ impl Schedule {
     pub fn is_current(&self, id: &str, generation: u64) -> bool {
         self.projects[id].generation == generation
     }
+    pub fn settled(&self) -> bool {
+        self.projects
+            .values()
+            .all(|p| !p.dirty() && p.retry_at.is_none())
+    }
     pub fn ready(&self) -> BTreeMap<String, u64> {
         self.projects
             .iter()
@@ -79,7 +84,7 @@ impl Schedule {
                 !p.paused
                     && ((p.dirty() && (p.baseline.is_some() || p.internal))
                         || p.periodic.is_some_and(|(_, due)| due <= Instant::now()))
-                    && p.retry_at <= Instant::now()
+                    && p.retry_at.is_none_or(|retry| retry <= Instant::now())
             })
             .map(|(id, p)| (id.clone(), p.generation))
             .collect()
@@ -90,9 +95,10 @@ impl Schedule {
             .filter(|p| !p.paused)
             .filter_map(|p| {
                 if p.dirty() && (p.baseline.is_some() || p.internal) {
-                    Some(p.retry_at)
+                    Some(p.retry_at.unwrap_or_else(Instant::now))
                 } else {
-                    p.periodic.map(|(_, due)| due.max(p.retry_at))
+                    p.periodic
+                        .map(|(_, due)| due.max(p.retry_at.unwrap_or(due)))
                 }
             })
             .min()
@@ -103,13 +109,13 @@ impl Schedule {
         if !p.dirty() {
             p.internal = false;
         }
-        p.retry_at = Instant::now();
+        p.retry_at = None;
         if let Some((interval, due)) = &mut p.periodic {
             *due = Instant::now() + *interval;
         }
     }
     pub fn retry(&mut self, id: &str, interval: Duration) {
-        self.projects.get_mut(id).unwrap().retry_at = Instant::now() + interval;
+        self.projects.get_mut(id).unwrap().retry_at = Some(Instant::now() + interval);
     }
 }
 

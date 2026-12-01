@@ -284,6 +284,20 @@ impl Status {
         }
         view
     }
+    pub(crate) fn drained_story_counts(&self) -> Option<Counts> {
+        let mut total = Counts::default();
+        for project in self.view.projects.iter().filter(|p| p.enabled) {
+            if project.observation.stale || project.polling.last_error.is_some() {
+                return None;
+            }
+            let counts = project.observation.counts?;
+            if counts.ready > 0 || counts.in_progress > 0 {
+                return None;
+            }
+            total.add(counts);
+        }
+        Some(total)
+    }
     pub fn coordinator_started(&mut self) {
         self.claim_reads.clear();
         self.view.coordinator.start("reading_boards");

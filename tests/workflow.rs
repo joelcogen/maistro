@@ -917,6 +917,109 @@ async fn projects_run_in_parallel_and_workers_commit_and_push_both_modes() {
 }
 
 #[tokio::test]
+async fn notify_sends_once_per_completed_story_batch_with_current_global_counts() {
+    use axum::{Router, http::Uri, routing::post};
+    use std::collections::BTreeMap;
+
+    let mut f = Fixture::new(&[
+        Mode::Master,
+        Mode::Pr,
+        Mode::Master,
+        Mode::Master,
+        Mode::Master,
+    ]);
+    f.shortcut(1, "shortcut");
+    f.config.projects[3].enabled = false;
+    for (id, status) in [
+        ("p0", "Done"),
+        ("p1", "Done"),
+        ("p2", "Backlog"),
+        ("p3", "Backlog"),
+        ("p4", "Review"),
+    ] {
+        f.status(id, status);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let webhook = Router::new().route(
+        "/notify/device",
+        post(move |uri: Uri| async move {
+            sender.send(uri).unwrap();
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, webhook).await.unwrap() });
+    f.config.orchestrator.notify_url = Some(format!(
+        "http://{address}/notify/device?token=fixture&title=example&body=example"
+    ));
+    let (token, job) = f.start();
+
+    let observed = |id: &str, status: &str, since: usize| {
+        f.events().iter().skip(since).any(|event| {
+            event["observations"].as_array().is_some_and(|reads| {
+                reads
+                    .iter()
+                    .any(|read| read["project_id"] == id && read["counts"][status] == 1)
+            })
+        })
+    };
+    let quiet = Duration::from_millis(1200);
+    assert!(
+        f.wait(|| observed("p0", "done", 0)
+            && observed("p1", "done", 0)
+            && observed("p2", "backlog", 0))
+            .await
+    );
+    assert!(tokio::time::timeout(quiet, received.recv()).await.is_err());
+
+    f.touch("hold-story-p1");
+    f.status("p1", "Ready");
+    assert!(f.wait(|| observed("p1", "ready", 0)).await);
+    f.touch("outage");
+    f.status("p0", "Ready");
+    assert!(
+        f.wait(|| f.events().iter().any(|e| e["kind"] == "outage"))
+            .await
+    );
+    assert!(received.try_recv().is_err());
+    fs::remove_file(f.temp.path().join("outage")).unwrap();
+    assert!(f.wait(|| f.board()["p0"]["status"] == "Done").await);
+    assert!(tokio::time::timeout(quiet, received.recv()).await.is_err());
+    fs::remove_file(f.temp.path().join("hold-story-p1")).unwrap();
+
+    let mut expect_notification = async |expected: &str| {
+        let uri = tokio::time::timeout(Duration::from_secs(15), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://{address}{uri}")).unwrap();
+        assert_eq!(url.query_pairs().count(), 4);
+        let params: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["token"], "fixture");
+        assert_eq!(params["title"], "Maistro");
+        assert_eq!(params["body"], expected);
+        assert_eq!(
+            params["iconUrl"],
+            "https://placehold.co/512x512/234c7b/d8ecff?text=M"
+        );
+        assert!(tokio::time::timeout(quiet, received.recv()).await.is_err());
+    };
+    expect_notification("All work finished\nReview: 2\nBacklog: 1").await;
+
+    let since = f.events().len();
+    f.status("p1", "Done");
+    f.status("p4", "Done");
+    assert!(
+        f.wait(|| observed("p1", "done", since) && observed("p4", "done", since))
+            .await
+    );
+    f.status("p2", "Ready");
+    expect_notification("All work finished").await;
+    f.stop(token, job).await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn completion_prompts_route_frozen_modes_to_exact_statuses_for_both_providers() {
     use maistro::model::{Completion, Outcome, Report, Snapshot, StoryRef};
 

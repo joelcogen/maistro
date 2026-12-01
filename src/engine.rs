@@ -6,7 +6,7 @@ use crate::{
     model::{Assignment, Completion, Coordination, Outcome, Report, Snapshot, StoryRef},
     poll, process,
     schedule::Schedule,
-    status::{self, DreamRejection, DreamRequest, Status},
+    status::{self, Counts, DreamRejection, DreamRequest, Status},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
@@ -223,6 +223,20 @@ impl Engine {
         status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut workers = JoinSet::new();
         let mut dream_workers = JoinSet::new();
+        let notification = self
+            .config
+            .orchestrator
+            .notification_url()?
+            .map(|url| {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map(|client| (client, url))
+            })
+            .transpose()?;
+        let mut notifications = JoinSet::new();
+        let mut awaiting_drain = false;
         let mut dreams = Dreams::new(&self.config)?;
         let mut coordinator = JoinSet::new();
         let mut state = State::default();
@@ -290,6 +304,19 @@ impl Engine {
                     }
                 }
                 for (id, project) in &schedule.projects { diagnostics.poll_dirty(id, project.dirty()); }
+                if awaiting_drain
+                    && state.active.is_empty()
+                    && state.pending.is_empty()
+                    && dream_workers.is_empty()
+                    && coordinator.is_empty()
+                    && Instant::now() >= coalesce_until
+                    && schedule.settled()
+                    && let Some(counts) = diagnostics.drained_story_counts()
+                    && let Some((client, url)) = &notification
+                {
+                    awaiting_drain = false;
+                    notifications.spawn(notify_finished(client.clone(), url.clone(), counts));
+                }
                 let deadline = schedule.deadline().map(|d| d.max(coalesce_until));
                 published.send_replace(Arc::new(diagnostics.snapshot()));
                 tokio::select! {
@@ -300,6 +327,7 @@ impl Engine {
                         anyhow::bail!("status server stopped unexpectedly");
                     }
                     _ = status_tick.tick() => {},
+                    _ = notifications.join_next(), if !notifications.is_empty() => {},
                     Some(DreamRequest { project_id: id, reply }) = dream_requests.recv(), if self.config.status.enabled => {
                         if reply.is_closed() {
                             continue;
@@ -337,6 +365,10 @@ impl Engine {
                         match outcome.context("coordinator disappeared")?? {
                             Ok(update) => {
                                 diagnostics.coordinator_finished_for(Some(&update.observations), &pass.keys().cloned().collect::<Vec<_>>());
+                                // Arm only once the source has recorded a successful result.
+                                awaiting_drain |= notification.is_some() && state.pending.values().any(|c| {
+                                    c.report.outcome == Outcome::Completed && update.acknowledged.contains(&c.id)
+                                });
                                 let released: Vec<_> = state.pending.values()
                                     .filter(|c| update.acknowledged.contains(&c.id) || update.cancel.contains(&c.story))
                                     .map(|c| c.story.project_id.clone()).collect();
@@ -492,6 +524,7 @@ impl Engine {
         }
         // Idle/slow HTTP clients must not delay daemon shutdown.
         server.shutdown().await;
+        notifications.shutdown().await;
         tracing::info!("maistro stopped; story sources will drive recovery on next start");
         result
     }
@@ -556,6 +589,44 @@ impl Engine {
             });
         }
         Ok(())
+    }
+}
+
+async fn notify_finished(client: reqwest::Client, mut url: reqwest::Url, counts: Counts) {
+    use std::fmt::Write as _;
+
+    let mut body = String::from("All work finished");
+    if counts.review > 0 {
+        write!(body, "\nReview: {}", counts.review).unwrap();
+    }
+    if counts.backlog > 0 {
+        write!(body, "\nBacklog: {}", counts.backlog).unwrap();
+    }
+    let parameters: Vec<_> = url
+        .query_pairs()
+        .filter(|(name, _)| !matches!(name.as_ref(), "title" | "body" | "iconUrl"))
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(parameters)
+        .append_pair("title", "Maistro")
+        .append_pair("body", &body)
+        .append_pair(
+            "iconUrl",
+            "https://placehold.co/512x512/234c7b/d8ecff?text=M",
+        );
+    // The webhook URL is a credential. Keep it and any response body out of logs.
+    match client.post(url).send().await {
+        Ok(response) if response.status().is_success() => {
+            tracing::info!("sent work finished notification")
+        }
+        Ok(response) => {
+            tracing::warn!(status = %response.status(), "work finished notification rejected")
+        }
+        Err(error) => {
+            tracing::warn!(error = %error.without_url(), "work finished notification failed")
+        }
     }
 }
 
