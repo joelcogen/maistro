@@ -159,16 +159,18 @@ authorizes stories from fresh source reads.
 
 ## Daily dream phases
 
-An enabled project can start one dream phase per local calendar day, from the
-[configured time](README.md#dreams) onward. The project needs at least one dream
-file and either story worker activity since the last phase or a new or edited
-dream file. Blocked story work counts. Maistro compares filenames and contents
-with the last phase, so the first set of files counts as new.
+An enabled project can start one dream phase per local calendar day. Maistro
+checks once during the [configured minute](README.md#dreams). The project needs
+at least one dream file and either story worker activity since the last phase
+or a new or edited dream file. Blocked story work counts. Maistro compares
+filenames and contents with the last phase, so the first set of files counts as
+new.
 
 The coordinator needs a complete, fresh read that shows no Ready or In Progress
-stories. Active work, pending results, and new assignments take precedence. A
-project with work queued can become eligible later that day. Incomplete reads
-retry on the usual coordination schedule.
+stories before the scheduled minute ends. Active work, pending results, and new
+assignments take precedence. If the check is skipped or the fresh read fails,
+the next automatic check is at the next scheduled time. Story activity and
+changes to dream files remain eligible input for that check.
 
 The [dashboard's Dream now button](README.md#dashboard) requests a phase for one
 project via `POST /api/dream`. The request skips the configured start time and

@@ -1,3 +1,4 @@
+use chrono::{Local, NaiveDateTime, TimeDelta, Utc};
 use maistro::{
     config::{Agents, Config, Mode, Orchestrator, Project, Statuses},
     engine::Engine,
@@ -222,6 +223,29 @@ impl Fixture {
         self.config.status.enabled = true;
         self.config.status.port = listener.local_addr().unwrap().port();
     }
+    fn manual_dreams(&mut self) {
+        self.enable_status();
+        self.config.orchestrator.dream_time = (Local::now() + TimeDelta::hours(12))
+            .format("%H:%M")
+            .to_string();
+    }
+    async fn request_dream(&self, id: &str) -> (u16, String) {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+            .post(format!(
+                "http://127.0.0.1:{}/api/dream",
+                self.config.status.port
+            ))
+            .header("Content-Type", "application/json")
+            .body(json!({"project_id": id}).to_string())
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
     async fn status_snapshot(&self) -> Value {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", self.config.status.port))
@@ -309,6 +333,32 @@ fn write_dream(project: &Project, name: &str, instructions: &str) {
     let dir = project.repo.join("dreams");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(name), instructions).unwrap();
+}
+
+// Set the daemon's local clock near the start of the scheduled minute without
+// modifying the test runner's timezone or waiting for the wall clock.
+fn timezone_at(local: NaiveDateTime) -> String {
+    let offset = (Utc::now().naive_utc() - local).num_seconds();
+    let sign = if offset < 0 { '-' } else { '+' };
+    let seconds = offset.unsigned_abs();
+    format!(
+        "TST{sign}{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+async fn stop_daemon(mut daemon: tokio::process::Child) {
+    let pid = daemon.id().unwrap() as i32;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
@@ -479,12 +529,16 @@ async fn local_dreams_complete_with_and_without_a_commit_without_a_token() {
     let mut f = Fixture::new(&[Mode::Master]);
     f.local(0);
     fs::remove_file(&f.config.agents.github_token_file).unwrap();
-    f.config.orchestrator.dream_time = "00:00".into();
-    f.enable_status();
+    f.manual_dreams();
     f.status("p0", "Backlog");
     write_dream(&f.config.projects[0], "01-first.md", "run first");
     write_dream(&f.config.projects[0], "02-noop.md", "no changes");
     let (stop, job) = f.start();
+    assert!(
+        f.wait(|| f.events().iter().any(|e| e["kind"] == "coordinator_read"))
+            .await
+    );
+    assert_eq!(f.request_dream("p0").await.0, 202);
     let finished = f
         .wait(|| {
             f.events()
@@ -522,13 +576,14 @@ async fn local_dreams_complete_with_and_without_a_commit_without_a_token() {
 }
 
 #[tokio::test]
-async fn daily_dreams_require_complete_empty_queues_and_push_changes_in_order() {
+async fn dream_phases_require_complete_empty_queues_and_push_changes_in_order() {
     for claude in [false, true] {
         let mut f = Fixture::new(&[Mode::Master, Mode::Pr]);
         if claude {
             f.claude();
         }
-        f.config.orchestrator.dream_time = "00:00".into();
+        f.manual_dreams();
+        f.config.orchestrator.poll_interval_seconds = 30;
         let pr = &f.config.projects[1].repo;
         git(pr, &["switch", "-c", "dreams"]);
         fs::write(pr.join("old-dream.txt"), "existing dream work").unwrap();
@@ -561,20 +616,16 @@ async fn daily_dreams_require_complete_empty_queues_and_push_changes_in_order() 
             f.wait(|| read_count("p0", "ready") && read_count("p1", "in_progress"))
                 .await
         );
+        assert_eq!(f.request_dream("p0").await.0, 409);
+        assert_eq!(f.request_dream("p1").await.0, 409);
         f.touch("missing-observations");
         f.status("p0", "Backlog");
         f.status("p1", "Review");
-        assert!(
-            f.wait(|| f
-                .events()
-                .iter()
-                .filter(|e| e["observations"] == json!([]))
-                .count()
-                >= 2)
-                .await
-        );
+        assert_eq!(f.request_dream("p0").await.0, 503);
         assert!(!f.events().iter().any(|e| e["kind"] == "dream_start"));
         fs::remove_file(f.temp.path().join("missing-observations")).unwrap();
+        assert_eq!(f.request_dream("p0").await.0, 202);
+        assert_eq!(f.request_dream("p1").await.0, 202);
 
         assert!(
             f.wait(|| f
@@ -621,6 +672,101 @@ async fn daily_dreams_require_complete_empty_queues_and_push_changes_in_order() 
         }
         f.stop(stop, job).await;
     }
+}
+
+#[tokio::test]
+async fn clearing_the_scheduled_queue_defers_dreams_until_the_next_day() {
+    let mut f = Fixture::new(&[Mode::Master]);
+    f.enable_status();
+    write_dream(&f.config.projects[0], "01.md", "no changes");
+    f.touch("hold-story-p0");
+    f.status("p0", "In Progress");
+    let config = f.temp.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[orchestrator]\nruntime_dir='runtime'\npoll_interval_seconds=1\n\
+             [status]\nenabled=true\nport={}\n\
+             [agents]\ncodex='./fake-codex'\ncodex_home='codex-home'\ngithub_token_file='github-token'\n\
+             [[projects]]\nid='p0'\nrepo='p0'\nappflowy_page='board-0'\n\
+             mode='master'\nremote='origin'\nbase_branch='main'\n",
+            f.config.status.port
+        ),
+    )
+    .unwrap();
+    let start_at = |local| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_maistro"))
+            .args(["run", "--config"])
+            .arg(&config)
+            .env("TZ", timezone_at(local))
+            .env("RUST_LOG", "warn")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let read_count = || {
+        f.events()
+            .iter()
+            .filter(|e| e["kind"] == "coordinator_read")
+            .count()
+    };
+    let now = Utc::now().naive_utc();
+    let today = now.date().and_hms_opt(3, 0, 1).unwrap();
+    let first = if today > now {
+        today - TimeDelta::days(1)
+    } else {
+        today
+    };
+    let daemon = start_at(first);
+    assert!(f.wait(|| read_count() > 0).await);
+    fs::remove_file(f.temp.path().join("hold-story-p0")).unwrap();
+    f.status("p0", "Ready");
+    assert!(f.wait(|| f.board()["p0"]["status"] == "Done").await);
+
+    // Let the completion be recorded and a fresh pass see the empty queue.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = f.status_snapshot().await;
+            let project = &status["projects"][0];
+            if project["observation"]["counts"]["done"] == 1
+                && project["polling"]["dirty"] == false
+                && status["coordinator"]["state"] == "idle"
+            {
+                assert_eq!(project["worker"]["state"], "idle");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_daemon(daemon).await;
+    assert!(!f.events().iter().any(|e| e["kind"] == "dream_start"));
+
+    let reads = read_count();
+    let daemon = start_at(first + TimeDelta::minutes(1));
+    assert!(f.wait(|| read_count() > reads).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = f.status_snapshot().await;
+            if status["coordinator"]["latest_event"] == "Coordination pass completed" {
+                assert_eq!(status["projects"][0]["worker"]["state"], "idle");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_daemon(daemon).await;
+    assert!(!f.events().iter().any(|e| e["kind"] == "dream_start"));
+
+    let daemon = start_at(first + TimeDelta::days(1));
+    assert!(
+        f.wait(|| f.events().iter().any(|e| e["kind"] == "dream_finish"))
+            .await
+    );
+    stop_daemon(daemon).await;
 }
 
 #[tokio::test]
@@ -680,10 +826,14 @@ exec git "$@"
     )
     .unwrap();
     let log = root.join("daemon.log");
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_maistro"))
+    let daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_maistro"))
         .args(["run", "--config"])
         .arg(config_path)
         .env("PATH", path)
+        .env(
+            "TZ",
+            timezone_at(Utc::now().date_naive().and_hms_opt(0, 0, 1).unwrap()),
+        )
         .env("RUST_LOG", "info")
         .stderr(fs::File::create(&log).unwrap())
         .kill_on_drop(true)
@@ -698,15 +848,7 @@ exec git "$@"
                 == 5
         })
         .await;
-    let pid = daemon.id().unwrap() as i32;
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    assert!(
-        tokio::time::timeout(Duration::from_secs(10), daemon.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
+    stop_daemon(daemon).await;
     let logs = fs::read_to_string(log).unwrap();
     assert!(finished, "{logs}");
     assert_eq!(logs.matches("completed=true").count(), 5, "{logs}");
@@ -735,12 +877,17 @@ exec git "$@"
 #[tokio::test]
 async fn dream_phase_holds_its_projects_worker_slot_until_it_finishes() {
     let mut f = Fixture::new(&[Mode::Master, Mode::Master]);
-    f.config.orchestrator.dream_time = "00:00".into();
+    f.manual_dreams();
     write_dream(&f.config.projects[0], "01.md", "no changes");
     f.status("p0", "Backlog");
     f.touch("hold-dream-p0");
 
     let (stop, job) = f.start();
+    assert!(
+        f.wait(|| f.events().iter().any(|e| e["kind"] == "coordinator_read"))
+            .await
+    );
+    assert_eq!(f.request_dream("p0").await.0, 202);
     assert!(
         f.wait(|| f.events().iter().any(|e| e["kind"] == "dream_start"))
             .await
@@ -772,8 +919,7 @@ async fn dream_phase_holds_its_projects_worker_slot_until_it_finishes() {
 #[tokio::test]
 async fn dashboard_dream_checks_live_board_and_uses_the_daily_checkpoint() {
     let mut f = Fixture::new(&[Mode::Master]);
-    f.enable_status();
-    f.config.orchestrator.dream_time = "23:59".into();
+    f.manual_dreams();
     f.config.orchestrator.poll_interval_seconds = 30;
     f.touch("hold-story-p0");
     f.touch("hold-dream-p0");
@@ -783,26 +929,8 @@ async fn dashboard_dream_checks_live_board_and_uses_the_daily_checkpoint() {
             .await
     );
 
-    // Add a file after the first scheduler tick, so only the dashboard can start it during this test.
     write_dream(&f.config.projects[0], "manual.md", "no changes");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let request = || async {
-        let response = client
-            .post(format!(
-                "http://127.0.0.1:{}/api/dream",
-                f.config.status.port
-            ))
-            .header("Content-Type", "application/json")
-            .body(r#"{"project_id":"p0"}"#)
-            .send()
-            .await
-            .unwrap();
-        (response.status().as_u16(), response.text().await.unwrap())
-    };
+    let request = || f.request_dream("p0");
     for status in ["Ready", "In Progress"] {
         f.status("p0", status);
         let (code, message) = request().await;

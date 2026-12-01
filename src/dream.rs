@@ -4,8 +4,8 @@ use crate::{
     status::ReadState,
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use serde::{Deserialize, Serialize};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -98,23 +98,43 @@ struct Checkpoint {
 struct ProjectDreams {
     path: PathBuf,
     checkpoint: Checkpoint,
-    candidate: Option<(NaiveDate, Manifest)>,
 }
 
 impl ProjectDreams {
     fn save(&mut self, checkpoint: Checkpoint) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
-        serde_json::to_writer(&mut file, &checkpoint)?;
-        file.flush()?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path)?;
+        save_checkpoint(&self.path, &checkpoint)?;
         self.checkpoint = checkpoint;
         Ok(())
     }
 }
 
+fn read_checkpoint<T: Default + DeserializeOwned>(path: &Path) -> Result<T> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    }
+    .with_context(|| format!("read dream checkpoint {}", path.display()))
+}
+
+fn save_checkpoint(path: &Path, checkpoint: &impl Serialize) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer(&mut file, checkpoint)?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub(crate) struct Phase {
+    day: NaiveDate,
+    manifest: Manifest,
+}
+
 pub(crate) struct Dreams {
     time: NaiveTime,
+    schedule_path: PathBuf,
+    last_scheduled: Option<NaiveDate>,
     projects: BTreeMap<String, ProjectDreams>,
 }
 
@@ -123,29 +143,39 @@ impl Dreams {
         let time = parse_time(&config.orchestrator.dream_time)?;
         let root = config.orchestrator.runtime_dir.join("dreams");
         fs::create_dir_all(&root)?;
+        let schedule_path = root.join(".schedule.json");
+        let last_scheduled = read_checkpoint(&schedule_path)?;
         let mut projects = BTreeMap::new();
         for project in config.projects.iter().filter(|p| p.enabled) {
             let path = root.join(format!("{}.json", project.id));
-            let checkpoint = match fs::read(&path) {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .with_context(|| format!("read dream checkpoint {}", path.display()))?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Checkpoint::default(),
-                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-            };
-            projects.insert(
-                project.id.clone(),
-                ProjectDreams {
-                    path,
-                    checkpoint,
-                    candidate: None,
-                },
-            );
+            let checkpoint = read_checkpoint(&path)?;
+            projects.insert(project.id.clone(), ProjectDreams { path, checkpoint });
         }
-        Ok(Self { time, projects })
+        Ok(Self {
+            time,
+            schedule_path,
+            last_scheduled,
+            projects,
+        })
     }
 
-    pub fn day(&self, local: NaiveDateTime) -> Option<NaiveDate> {
-        (local.time() >= self.time).then_some(local.date())
+    pub fn scheduled_minute(&self, local: NaiveDateTime) -> Option<NaiveDate> {
+        let time = local.time();
+        (time.hour() == self.time.hour() && time.minute() == self.time.minute())
+            .then_some(local.date())
+    }
+
+    pub fn take_scheduled_day(&mut self, local: NaiveDateTime) -> Result<Option<NaiveDate>> {
+        let Some(day) = self
+            .scheduled_minute(local)
+            .filter(|day| self.last_scheduled.is_none_or(|last| last < *day))
+        else {
+            return Ok(None);
+        };
+        // A skipped check is still consumed, including across a same-minute restart.
+        save_checkpoint(&self.schedule_path, &day).context("checkpoint dream schedule")?;
+        self.last_scheduled = Some(day);
+        Ok(Some(day))
     }
 
     pub fn record_story_work(&mut self, id: &str) -> Result<()> {
@@ -159,51 +189,27 @@ impl Dreams {
         Ok(())
     }
 
-    /// Wake coordination once per candidate/day. A busy board can wake it again
-    /// through the usual polling path when its state changes.
-    pub fn refresh(&mut self, project: &Project, day: Option<NaiveDate>) -> Result<bool> {
-        let state = self.projects.get_mut(&project.id).unwrap();
-        let Some(day) =
-            day.filter(|day| state.checkpoint.last_phase.is_none_or(|last| last < *day))
-        else {
-            state.candidate = None;
-            return Ok(false);
-        };
-        let manifest = match Manifest::read(&project.repo) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                state.candidate = None;
-                return Err(e).context("discover Markdown files in dreams/");
-            }
-        };
+    pub fn prepare(&self, project: &Project, day: NaiveDate) -> Result<Option<Phase>> {
+        let state = &self.projects[&project.id];
+        if state.checkpoint.last_phase.is_some_and(|last| last >= day) {
+            return Ok(None);
+        }
+        let manifest =
+            Manifest::read(&project.repo).context("discover Markdown files in dreams/")?;
         let files_changed = manifest
             .fingerprints
             .iter()
             .any(|(name, digest)| state.checkpoint.manifest.get(name) != Some(digest));
         if manifest.files.is_empty() || (!state.checkpoint.story_work && !files_changed) {
-            state.candidate = None;
-            return Ok(false);
+            return Ok(None);
         }
-        let wake = state
-            .candidate
-            .as_ref()
-            .is_none_or(|(date, _)| *date != day);
-        state.candidate = Some((day, manifest));
-        Ok(wake)
+        Ok(Some(Phase { day, manifest }))
     }
 
-    pub fn candidate(&self, id: &str) -> Option<NaiveDate> {
-        self.projects[id].candidate.as_ref().map(|(date, _)| *date)
-    }
-
-    pub fn start(&mut self, id: &str) -> Result<Vec<Dream>> {
-        let state = self.projects.get_mut(id).unwrap();
-        let (day, manifest) = state
-            .candidate
-            .take()
-            .context("dream phase has no candidate")?;
+    pub fn start(&mut self, id: &str, phase: Phase) -> Result<Vec<Dream>> {
+        let Phase { day, manifest } = phase;
         // Checkpoint before dispatch so a restart cannot replay a release or another side effect.
-        state.save(Checkpoint {
+        self.projects.get_mut(id).unwrap().save(Checkpoint {
             last_phase: Some(day),
             manifest: manifest.fingerprints,
             story_work: false,
@@ -238,7 +244,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_time_uses_a_daily_window_and_validates_the_config_value() {
+    fn schedule_is_consumed_once_in_the_configured_local_minute() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             orchestrator: crate::config::Orchestrator {
@@ -249,14 +255,52 @@ mod tests {
             agents: Default::default(),
             projects: vec![],
         };
-        let dreams = Dreams::new(&config).unwrap();
+        let mut dreams = Dreams::new(&config).unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
-        assert_eq!(dreams.day(day.and_hms_opt(2, 59, 59).unwrap()), None);
-        assert_eq!(dreams.day(day.and_hms_opt(3, 0, 0).unwrap()), Some(day));
-        assert_eq!(dreams.day(day.and_hms_opt(23, 59, 0).unwrap()), Some(day));
+        let tomorrow = day.succ_opt().unwrap();
         assert_eq!(
-            dreams.day(day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap()),
+            dreams
+                .take_scheduled_day(day.and_hms_opt(2, 59, 59).unwrap())
+                .unwrap(),
             None
+        );
+        assert_eq!(
+            dreams
+                .take_scheduled_day(day.and_hms_opt(3, 0, 0).unwrap())
+                .unwrap(),
+            Some(day)
+        );
+        assert_eq!(
+            dreams
+                .take_scheduled_day(day.and_hms_opt(3, 0, 1).unwrap())
+                .unwrap(),
+            None
+        );
+        let mut dreams = Dreams::new(&config).unwrap();
+        assert_eq!(
+            dreams
+                .take_scheduled_day(day.and_hms_opt(3, 0, 59).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            dreams
+                .take_scheduled_day(tomorrow.and_hms_opt(3, 1, 0).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            dreams
+                .take_scheduled_day(tomorrow.and_hms_opt(23, 59, 0).unwrap())
+                .unwrap(),
+            None
+        );
+        let next_day = tomorrow.succ_opt().unwrap();
+        assert_eq!(
+            dreams
+                .take_scheduled_day(next_day.and_hms_opt(3, 0, 20).unwrap())
+                .unwrap(),
+            Some(next_day)
         );
         for invalid in ["3:00", "24:00", "03:60", "03:00:00", "03:00Z", ""] {
             assert!(parse_time(invalid).is_err(), "{invalid}");
@@ -296,9 +340,8 @@ mod tests {
         let tomorrow = day.succ_opt().unwrap();
         let later = tomorrow.succ_opt().unwrap();
         let mut dreams = Dreams::new(&config).unwrap();
-        assert!(!dreams.refresh(project, None).unwrap());
-        assert!(dreams.refresh(project, Some(day)).unwrap());
-        let tasks = dreams.start(&project.id).unwrap();
+        let phase = dreams.prepare(project, day).unwrap().unwrap();
+        let tasks = dreams.start(&project.id, phase).unwrap();
         assert_eq!(
             tasks
                 .iter()
@@ -309,21 +352,38 @@ mod tests {
         assert_eq!(tasks[0].instructions, "first");
 
         let mut dreams = Dreams::new(&config).unwrap();
-        assert!(!dreams.refresh(project, Some(day)).unwrap());
-        assert!(!dreams.refresh(project, Some(tomorrow)).unwrap());
+        assert!(dreams.prepare(project, day).unwrap().is_none());
+        assert!(dreams.prepare(project, tomorrow).unwrap().is_none());
+        assert_eq!(
+            dreams
+                .take_scheduled_day(tomorrow.and_hms_opt(3, 0, 0).unwrap())
+                .unwrap(),
+            Some(tomorrow)
+        );
         dreams.record_story_work(&project.id).unwrap();
 
         let mut dreams = Dreams::new(&config).unwrap();
-        assert!(dreams.refresh(project, Some(tomorrow)).unwrap());
-        dreams.start(&project.id).unwrap();
-        assert!(!dreams.refresh(project, Some(later)).unwrap());
-        fs::remove_file(files.join("02.md")).unwrap();
-        assert!(!dreams.refresh(project, Some(later)).unwrap());
-        fs::write(example, "edited first").unwrap();
-        assert!(!dreams.refresh(project, Some(tomorrow)).unwrap());
-        assert!(dreams.refresh(project, Some(later)).unwrap());
         assert_eq!(
-            dreams.start(&project.id).unwrap()[0].instructions,
+            dreams
+                .take_scheduled_day(tomorrow.and_hms_opt(13, 0, 0).unwrap())
+                .unwrap(),
+            None
+        );
+        let scheduled = dreams
+            .take_scheduled_day(later.and_hms_opt(3, 0, 0).unwrap())
+            .unwrap()
+            .unwrap();
+        let phase = dreams.prepare(project, scheduled).unwrap().unwrap();
+        dreams.start(&project.id, phase).unwrap();
+        let next_day = later.succ_opt().unwrap();
+        assert!(dreams.prepare(project, next_day).unwrap().is_none());
+        fs::remove_file(files.join("02.md")).unwrap();
+        assert!(dreams.prepare(project, next_day).unwrap().is_none());
+        fs::write(example, "edited first").unwrap();
+        assert!(dreams.prepare(project, later).unwrap().is_none());
+        let phase = dreams.prepare(project, next_day).unwrap().unwrap();
+        assert_eq!(
+            dreams.start(&project.id, phase).unwrap()[0].instructions,
             "edited first"
         );
     }

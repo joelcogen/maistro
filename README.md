@@ -391,15 +391,16 @@ per file. For symlinks to regular files, Maistro uses the link name for ordering
 and reads the target for instructions. Use prefixes such as `01-` and `02-` to set
 the order.
 
-By default, scheduled dream phases can start from `03:00` in the daemon's local
-timezone. Set `orchestrator.dream_time` to change the time.
+Maistro checks once for scheduled dreams during the `03:00` minute in the
+daemon's local timezone. If the conditions aren't met, it waits until the next
+scheduled check. Set `orchestrator.dream_time` to change the time.
 
 ```toml
 [orchestrator]
 dream_time = "03:00" # HH:MM in the daemon's local timezone
 ```
 
-To start a phase early, use **Dream now** on the [dashboard](#dashboard).
+To request a phase outside the schedule, use **Dream now** on the [dashboard](#dashboard).
 See [daily dream phases](HOW_IT_WORKS.md#daily-dream-phases) for eligibility and
 delivery.
 

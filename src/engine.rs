@@ -241,8 +241,6 @@ impl Engine {
         let mut coordinator = JoinSet::new();
         let mut state = State::default();
         let interval = Duration::from_secs(self.config.orchestrator.poll_interval_seconds);
-        let mut dream_tick = tokio::time::interval(interval.min(Duration::from_secs(30)));
-        dream_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut schedule = Schedule::new(
             self.config
                 .projects
@@ -279,6 +277,7 @@ impl Engine {
         }
         drop(poll_sender);
         let mut pass = BTreeMap::new();
+        let mut scheduled_dreams = BTreeMap::new();
         let mut dream_pass = BTreeMap::new();
         let mut requested_dreams = BTreeMap::new();
         let mut manual_pass = BTreeMap::new();
@@ -291,7 +290,11 @@ impl Engine {
                 if coordinator.is_empty() && Instant::now() >= coalesce_until {
                     pass = schedule.ready();
                     if !pass.is_empty() {
-                        dream_pass = pass.keys().filter_map(|id| dreams.candidate(id).map(|day| (id.clone(), day))).collect();
+                        let minute = dreams.scheduled_minute(Local::now().naive_local());
+                        dream_pass = pass.keys().filter_map(|id| {
+                            scheduled_dreams.remove(id).filter(|day| Some(*day) == minute)
+                                .map(|day| (id.clone(), day))
+                        }).collect();
                         manual_pass = pass.keys().filter_map(|id| requested_dreams.remove(id).map(|reply| (id.clone(), reply))).collect();
                         diagnostics.coordinator_started();
                         let mut snapshot = state.snapshot();
@@ -326,7 +329,30 @@ impl Engine {
                         outcome.context("status server disappeared")???;
                         anyhow::bail!("status server stopped unexpectedly");
                     }
-                    _ = status_tick.tick() => {},
+                    _ = status_tick.tick() => {
+                        let now = Local::now().naive_local();
+                        if dreams.scheduled_minute(now).is_none() {
+                            scheduled_dreams.clear();
+                            dream_pass.clear();
+                        }
+                        let Some(day) = dreams.take_scheduled_day(now)? else {
+                            continue;
+                        };
+                        for project in self.config.projects.iter().filter(|p| p.enabled) {
+                            let id = &project.id;
+                            if schedule.is_paused(id) || state.busy(id) {
+                                continue;
+                            }
+                            match dreams.prepare(project, day) {
+                                Ok(Some(_)) => {
+                                    scheduled_dreams.insert(id.clone(), day);
+                                    schedule.wake(id);
+                                }
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(project=%id, error=%format!("{error:#}"), "dream discovery failed"),
+                            }
+                        }
+                    }
                     _ = notifications.join_next(), if !notifications.is_empty() => {},
                     Some(DreamRequest { project_id: id, reply }) = dream_requests.recv(), if self.config.status.enabled => {
                         if reply.is_closed() {
@@ -347,20 +373,6 @@ impl Engine {
                             requested_dreams.insert(id, reply);
                         }
                     }
-                    _ = dream_tick.tick() => {
-                        let day = dreams.day(Local::now().naive_local());
-                        for project in self.config.projects.iter().filter(|p| p.enabled) {
-                            let id = &project.id;
-                            if schedule.is_paused(id) || state.busy(id) {
-                                continue;
-                            }
-                            match dreams.refresh(project, day) {
-                                Ok(true) => schedule.wake(id),
-                                Ok(false) => {}
-                                Err(error) => tracing::warn!(project=%id, error=%format!("{error:#}"), "dream discovery failed"),
-                            }
-                        }
-                    }
                     outcome = coordinator.join_next(), if !coordinator.is_empty() => {
                         match outcome.context("coordinator disappeared")?? {
                             Ok(update) => {
@@ -374,7 +386,7 @@ impl Engine {
                                     .map(|c| c.story.project_id.clone()).collect();
                                 let mut dream_starts = Vec::new();
                                 let now = Local::now().naive_local();
-                                let day = dreams.day(now);
+                                let minute = dreams.scheduled_minute(now);
                                 for (id, generation) in &pass {
                                     let manual = manual_pass.remove(id).filter(|reply| !reply.is_closed());
                                     if update.retry_projects.contains(id) {
@@ -385,7 +397,7 @@ impl Engine {
                                         continue;
                                     }
                                     schedule.acknowledge(id, *generation);
-                                    let scheduled = day.is_some() && dream_pass.get(id).copied() == day && dreams.candidate(id) == day;
+                                    let scheduled = minute.is_some() && dream_pass.get(id).copied() == minute;
                                     if manual.is_none() && !scheduled {
                                         continue;
                                     }
@@ -397,10 +409,6 @@ impl Engine {
                                     } else if !schedule.is_current(id, *generation) {
                                         DreamRejection::BoardChanged
                                     } else if queue.is_none() {
-                                        if scheduled {
-                                            schedule.wake(id);
-                                            schedule.retry(id, interval);
-                                        }
                                         DreamRejection::BoardUnavailable
                                     } else {
                                         dream_starts.push((id.clone(), manual));
@@ -413,22 +421,27 @@ impl Engine {
                                 self.apply(update, &mut state, &mut workers, &stop, &mut diagnostics)?;
                                 for (id, manual) in dream_starts {
                                     let project = self.config.projects.iter().find(|p| p.id == id).unwrap().clone();
-                                    let phase_day = if manual.is_some() { Some(now.date()) } else { day };
                                     // The instructions may have changed while the coordinator was reading the board.
-                                    if let Err(error) = dreams.refresh(&project, phase_day) {
-                                        tracing::warn!(project=%id, error=%format!("{error:#}"), "dream discovery failed");
-                                        if let Some(reply) = manual {
-                                            let _ = reply.send(Err(DreamRejection::DiscoveryFailed));
+                                    let phase = match dreams.prepare(&project, now.date()) {
+                                        Ok(Some(phase)) => phase,
+                                        Ok(None) => {
+                                            if let Some(reply) = manual {
+                                                let _ = reply.send(Err(DreamRejection::Ineligible));
+                                            }
+                                            continue;
                                         }
+                                        Err(error) => {
+                                            tracing::warn!(project=%id, error=%format!("{error:#}"), "dream discovery failed");
+                                            if let Some(reply) = manual {
+                                                let _ = reply.send(Err(DreamRejection::DiscoveryFailed));
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    if manual.is_none() && dreams.scheduled_minute(Local::now().naive_local()) != minute {
                                         continue;
                                     }
-                                    if dreams.candidate(&id).is_none() {
-                                        if let Some(reply) = manual {
-                                            let _ = reply.send(Err(DreamRejection::Ineligible));
-                                        }
-                                        continue;
-                                    }
-                                    let tasks = dreams.start(&id)
+                                    let tasks = dreams.start(&id, phase)
                                         .with_context(|| format!("{id}: checkpoint dream phase"))?;
                                     schedule.pause(&id);
                                     diagnostics.dream_started(&id);
