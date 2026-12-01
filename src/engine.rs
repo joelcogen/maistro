@@ -253,7 +253,7 @@ impl Engine {
             .config
             .projects
             .iter()
-            .filter(|p| p.enabled && p.manager_prompt.is_some())
+            .filter(|p| p.enabled)
             .map(|p| (p.id.clone(), ManagerTrigger::default()))
             .collect();
         let notification = self
@@ -363,6 +363,9 @@ impl Engine {
                         anyhow::bail!("status server stopped unexpectedly");
                     }
                     _ = status_tick.tick() => {
+                        if self.config.status.enabled {
+                            diagnostics.refresh_managers(&self.config);
+                        }
                         let now = Local::now().naive_local();
                         if dreams.scheduled_minute(now).is_none() {
                             scheduled_dreams.clear();
@@ -394,15 +397,17 @@ impl Engine {
                         let rejection = match self.config.projects.iter().find(|p| p.id == id) {
                             None => ManagerRejection::UnknownProject,
                             Some(p) if !p.enabled => ManagerRejection::Disabled,
-                            Some(p) if p.manager_prompt.is_none() => ManagerRejection::NotConfigured,
-                            Some(_) if schedule.is_paused(&id) || state.busy(&id)
-                                || (!coordinator.is_empty() && pass.contains_key(&id))
-                                || requested_dreams.contains_key(&id) => ManagerRejection::Busy,
-                            Some(project) => {
-                                self.start_manager(project, &mut schedule, &mut diagnostics, &mut manager_workers, &stop);
-                                let _ = reply.send(Ok(()));
-                                continue;
-                            }
+                            Some(project) => match project.manager_prompt().transpose() {
+                                None => ManagerRejection::NotConfigured,
+                                Some(_) if schedule.is_paused(&id) || state.busy(&id)
+                                    || (!coordinator.is_empty() && pass.contains_key(&id))
+                                    || requested_dreams.contains_key(&id) => ManagerRejection::Busy,
+                                Some(prompt) => {
+                                    self.start_manager(project, prompt, &mut schedule, &mut diagnostics, &mut manager_workers, &stop);
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                            },
                         };
                         let _ = reply.send(Err(rejection));
                     }
@@ -463,16 +468,22 @@ impl Engine {
                                     if let Some(trigger) = manager_triggers.get_mut(id)
                                         && trigger.awaiting_drain
                                     {
-                                        if recorded_terminal || counts.is_none() {
-                                            // Observations may precede the terminal write. Read again before dispatch.
-                                            schedule.wake(id);
-                                            if counts.is_none() {
-                                                schedule.retry(id, interval);
+                                        let project = self.config.projects.iter().find(|p| &p.id == id).unwrap();
+                                        match project.manager_prompt().transpose() {
+                                            None => trigger.awaiting_drain = false,
+                                            Some(_) if recorded_terminal || counts.is_none() => {
+                                                // Observations may precede the terminal write. Read again before dispatch.
+                                                schedule.wake(id);
+                                                if counts.is_none() {
+                                                    schedule.retry(id, interval);
+                                                }
                                             }
-                                        } else if current && !state.busy(id) && !has_assignment
-                                            && counts.is_some_and(Counts::queue_empty)
-                                        {
-                                            manager_starts.push(id.clone());
+                                            Some(prompt) if current && !state.busy(id) && !has_assignment
+                                                && counts.is_some_and(Counts::queue_empty) =>
+                                            {
+                                                manager_starts.push((project, prompt));
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     let scheduled = minute.is_some() && dream_pass.get(id).copied() == minute;
@@ -497,10 +508,9 @@ impl Engine {
                                     }
                                 }
                                 self.apply(update, &mut state, &mut workers, &stop, &mut diagnostics)?;
-                                for id in manager_starts {
-                                    manager_triggers.get_mut(&id).unwrap().awaiting_drain = false;
-                                    let project = self.config.projects.iter().find(|p| p.id == id).unwrap();
-                                    self.start_manager(project, &mut schedule, &mut diagnostics, &mut manager_workers, &stop);
+                                for (project, prompt) in manager_starts {
+                                    manager_triggers.get_mut(&project.id).unwrap().awaiting_drain = false;
+                                    self.start_manager(project, prompt, &mut schedule, &mut diagnostics, &mut manager_workers, &stop);
                                 }
                                 for (id, manual) in dream_starts {
                                     if schedule.is_paused(&id) {
@@ -648,18 +658,22 @@ impl Engine {
     fn start_manager(
         &self,
         project: &crate::config::Project,
+        prompt: Result<String>,
         schedule: &mut Schedule,
         diagnostics: &mut Status,
         workers: &mut JoinSet<(String, Result<()>)>,
         stop: &CancellationToken,
     ) {
         schedule.pause(&project.id);
-        diagnostics.manager_started(&project.id);
+        diagnostics.manager_started(project, &self.config.agents);
         let project = project.clone();
         let agents = self.agents.clone();
         let cancel = stop.child_token();
         workers.spawn(async move {
-            let result = agents.manage(&project, &cancel).await;
+            let result = match prompt {
+                Ok(prompt) => agents.manage(&project, &prompt, &cancel).await,
+                Err(error) => Err(error),
+            };
             (project.id, result)
         });
     }

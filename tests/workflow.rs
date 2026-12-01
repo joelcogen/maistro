@@ -76,7 +76,6 @@ impl Fixture {
             projects.push(Project {
                 worker: None,
                 worker_effort: None,
-                manager_prompt: None,
                 manager_model: None,
                 manager_effort: None,
                 id,
@@ -337,10 +336,10 @@ impl Fixture {
 
 #[tokio::test]
 async fn managers_run_once_per_project_after_review_done_or_blocked_drains_its_queue() {
-    let mut f = Fixture::new(&[Mode::Pr, Mode::Master, Mode::Master]);
+    let f = Fixture::new(&[Mode::Pr, Mode::Master, Mode::Master]);
     let prompt = "Manager fixture\nCheck the project.\n";
-    for project in &mut f.config.projects {
-        project.manager_prompt = Some(prompt.into());
+    for project in &f.config.projects {
+        fs::write(project.repo.join("maistro-manager.md"), prompt).unwrap();
     }
     fs::write(
         f.temp.path().join("manager-settings.json"),
@@ -412,9 +411,10 @@ async fn manual_manager_uses_project_settings_and_excludes_other_repository_work
         fs::write(f.temp.path().join("efforts.json"), r#"["low",null]"#).unwrap();
         let prompt = "Manager fixture\nDo a manual check.\n";
         let project = &mut f.config.projects[0];
-        project.manager_prompt = Some(prompt.into());
         project.manager_model = Some("custom-manager".into());
         project.manager_effort = Some("high".into());
+        let prompt_path = project.repo.join("maistro-manager.md");
+        fs::write(&prompt_path, " \n\t").unwrap();
         fs::write(
             f.temp.path().join("manager-settings.json"),
             json!({"p0": [prompt, "custom-manager", "high"]}).to_string(),
@@ -428,7 +428,17 @@ async fn manual_manager_uses_project_settings_and_excludes_other_repository_work
         );
         assert_eq!(f.request_action("manager", "missing").await.0, 404);
         assert_eq!(f.request_action("manager", "p1").await.0, 409);
+        assert_eq!(f.request_action("manager", "p0").await.0, 409);
+        assert!(f.status_snapshot().await["projects"][0]["manager"].is_null());
         assert!(!f.events().iter().any(|e| e["kind"] == "manager_start"));
+        fs::write(&prompt_path, prompt).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.status_snapshot().await["projects"][0]["manager"].is_null() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
         let mut response = f.request_action("manager", "p0").await;
         if response.0 == 409 {
             // The startup pass observed Done before releasing the checkout.
@@ -453,6 +463,13 @@ async fn manual_manager_uses_project_settings_and_excludes_other_repository_work
         f.status("p1", "Ready");
         assert!(f.wait(|| f.board()["p1"]["status"] == "Done").await);
         assert_eq!(f.board()["p0"]["status"], "Ready");
+        let edited_prompt = "Manager fixture\nCheck the new story result.\n";
+        fs::write(&prompt_path, edited_prompt).unwrap();
+        fs::write(
+            f.temp.path().join("manager-settings.json"),
+            json!({"p0": [edited_prompt, "custom-manager", "high"]}).to_string(),
+        )
+        .unwrap();
         fs::remove_file(f.temp.path().join("hold-manager-p0")).unwrap();
         assert!(f.wait(|| f.board()["p0"]["status"] == "Done").await);
         assert!(
@@ -464,6 +481,8 @@ async fn manual_manager_uses_project_settings_and_excludes_other_repository_work
                 == 2)
                 .await
         );
+        fs::remove_file(prompt_path).unwrap();
+        assert_eq!(f.request_action("manager", "p0").await.0, 409);
         f.stop(cancel, job).await;
     }
 }

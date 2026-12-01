@@ -503,7 +503,7 @@ impl AgentRunner {
             json!({"active": snapshot.active, "pending": pending})
         );
         for project in &projects {
-            let custom = repository_prompt(project, "maistro-coordinator.md")?;
+            let custom = project.repository_prompt("maistro-coordinator.md")?;
             if !custom.is_empty() {
                 prompt.push_str(&format!(
                     "\nPROJECT COORDINATOR INSTRUCTIONS (apply only to project {}):\n{}\n",
@@ -573,11 +573,12 @@ impl AgentRunner {
         Ok(report)
     }
 
-    pub(crate) async fn manage(&self, project: &Project, cancel: &CancellationToken) -> Result<()> {
-        let prompt = project
-            .manager_prompt
-            .as_deref()
-            .context("manager prompt is missing")?;
+    pub(crate) async fn manage(
+        &self,
+        project: &Project,
+        prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         self.invoke(Invocation::Manager(project), prompt, None, cancel)
             .await?;
         Ok(())
@@ -599,7 +600,7 @@ impl AgentRunner {
                 dream::BRANCH
             }
         };
-        let custom = repository_prompt(project, "maistro-worker.md")?;
+        let custom = project.repository_prompt("maistro-worker.md")?;
         let git = json!({
             "mode": project.mode, "base_branch": project.base_branch, "remote": git_remote(project),
             "branch": branch
@@ -694,16 +695,6 @@ async fn verify_local_commit(
         project.base_branch
     );
     Ok(())
-}
-
-fn repository_prompt(project: &Project, filename: &str) -> Result<String> {
-    let path = project.repo.join(filename);
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => Ok(contents),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error)
-            .with_context(|| format!("{}: read prompt file {}", project.id, path.display())),
-    }
 }
 
 fn completion_target<'a>(project: &'a Project, completion: &Completion) -> Result<&'a str> {
@@ -864,7 +855,7 @@ fn story_branch(project: &Project, assignment: &Assignment) -> Result<Option<Str
 pub fn worker_prompt(project: &Project, assignment: &Assignment) -> Result<String> {
     let mode = assignment.effective_mode(project.mode);
     let branch = story_branch(project, assignment)?;
-    let custom = repository_prompt(project, "maistro-worker.md")?;
+    let custom = project.repository_prompt("maistro-worker.md")?;
     let git = json!({
         "mode":mode, "base_branch":project.base_branch, "remote":git_remote(project),
         "story_branch": branch,

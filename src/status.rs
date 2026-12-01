@@ -1,6 +1,6 @@
 //! Ephemeral display observations. This module has no agent or board client.
 use crate::{
-    config::{Config, Mode},
+    config::{Agents, Config, Mode, Project},
     model::{Assignment, Outcome},
 };
 use anyhow::{Context, Result};
@@ -134,6 +134,13 @@ impl Activity {
             clock: None,
         }
     }
+    fn for_manager(project: &Project, agents: &Agents) -> Self {
+        Self::new(
+            if project.enabled { "idle" } else { "disabled" },
+            project.manager_effort(agents).map(str::to_owned),
+            project.manager_model(agents).to_owned(),
+        )
+    }
     fn start(&mut self, state: &'static str) {
         let last_error = self.last_error;
         *self = Self::new(
@@ -224,13 +231,7 @@ impl Status {
                     p.worker_effort(&config.agents).map(str::to_owned),
                     p.worker(&config.agents).to_owned(),
                 ),
-                manager: p.manager_prompt.as_ref().map(|_| {
-                    Activity::new(
-                        if p.enabled { "idle" } else { "disabled" },
-                        p.manager_effort(&config.agents).map(str::to_owned),
-                        p.manager_model(&config.agents).to_owned(),
-                    )
-                }),
+                manager: None,
                 last_outcome: None,
                 polling: Polling {
                     method: if p.is_shortcut() && !p.shortcut_api() {
@@ -253,7 +254,7 @@ impl Status {
                 },
             })
             .collect();
-        Self {
+        let mut status = Self {
             started: Instant::now(),
             claim_reads: HashMap::new(),
             view: StatusSnapshot {
@@ -273,7 +274,11 @@ impl Status {
                     stale: false,
                 },
             },
+        };
+        if config.status.enabled {
+            status.refresh_managers(config);
         }
+        status
     }
     pub fn snapshot(&self) -> StatusSnapshot {
         let mut view = self.view.clone();
@@ -441,8 +446,27 @@ impl Status {
         worker.finish("idle", "Dream phase finished");
         worker.last_error = (!completed).then_some("Dream phase failed; see private daemon logs");
     }
-    pub fn manager_started(&mut self, id: &str) {
-        let manager = self.project(id).manager.as_mut().unwrap();
+    pub(crate) fn refresh_managers(&mut self, config: &Config) {
+        for project in &config.projects {
+            let manager = &mut self.project(&project.id).manager;
+            if manager
+                .as_ref()
+                .is_some_and(|activity| activity.state == "managing")
+            {
+                continue;
+            }
+            if matches!(project.manager_prompt(), Ok(None)) {
+                *manager = None;
+            } else {
+                manager.get_or_insert_with(|| Activity::for_manager(project, &config.agents));
+            }
+        }
+    }
+    pub(crate) fn manager_started(&mut self, project: &Project, agents: &Agents) {
+        let manager = self
+            .project(&project.id)
+            .manager
+            .get_or_insert_with(|| Activity::for_manager(project, agents));
         manager.start("managing");
         manager.latest_event = "Manager running";
         manager.last_error = None;

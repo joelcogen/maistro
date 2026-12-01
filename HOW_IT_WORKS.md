@@ -171,9 +171,10 @@ project. During a manager run, story dispatch and dreams wait for that project's
 checkout. Polling and other projects continue, and Maistro checks for new work
 when the manager finishes.
 
-The manager runs the configured prompt in the checkout with the worker timeout.
-Its output and any errors go to private daemon logs. Maistro displays failures
-on the dashboard and releases the checkout once the process stops.
+The manager reads `maistro-manager.md` from the checkout for each run and uses
+the worker timeout. Missing or blank files disable runs. Read errors and manager
+output go to private daemon logs. Maistro displays failures on the dashboard
+and releases the checkout once the run finishes.
 
 ## Daily dream phases
 

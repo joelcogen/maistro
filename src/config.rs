@@ -218,9 +218,7 @@ pub struct Project {
     /// Independent overrides of agents.worker and agents.worker_effort.
     pub worker: Option<String>,
     pub worker_effort: Option<String>,
-    /// Optional repository prompt and independent coordinator-setting overrides.
-    #[serde(skip_serializing)]
-    pub manager_prompt: Option<String>,
+    /// Independent overrides of the coordinator's model and effort.
     #[serde(skip_serializing)]
     pub manager_model: Option<String>,
     #[serde(skip_serializing)]
@@ -270,6 +268,19 @@ impl Project {
             .as_deref()
             .or(agents.coordinator_effort.as_deref())
     }
+    pub(crate) fn manager_prompt(&self) -> Result<Option<String>> {
+        let prompt = self.repository_prompt("maistro-manager.md")?;
+        Ok((!prompt.trim().is_empty()).then_some(prompt))
+    }
+    pub(crate) fn repository_prompt(&self, filename: &str) -> Result<String> {
+        let path = self.repo.join(filename);
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => Ok(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(error)
+                .with_context(|| format!("{}: read prompt file {}", self.id, path.display())),
+        }
+    }
     pub fn validate_agent_settings(&self, agents: &Agents) -> Result<()> {
         if let Some(model) = &self.worker {
             agents
@@ -285,13 +296,6 @@ impl Project {
                 .provider
                 .validate_model(&format!("projects.{}.manager_model", self.id), model)?;
         }
-        ensure!(
-            self.manager_prompt
-                .as_deref()
-                .is_none_or(|prompt| !prompt.trim().is_empty()),
-            "{}: manager_prompt must not be blank",
-            self.id
-        );
         agents.provider.validate_effort(
             &format!("projects.{}.manager_effort", self.id),
             self.manager_effort.as_deref(),

@@ -385,17 +385,18 @@ Review affects PR requests.
 
 ## Manager prompt
 
-Set `manager_prompt` on a project to run a prompt when its story queue drains.
-Maistro runs it in the project's checkout after a story reaches Review, Done,
-or Blocked and a fresh board read shows no Ready or In Progress stories.
-The [dashboard](#dashboard) also offers **Run manager** for configured projects.
+Put a UTF-8 Markdown prompt in `maistro-manager.md` at the root of the project's
+checkout. Maistro runs it there after a story reaches Review, Done, or Blocked
+and a fresh board read shows no Ready or In Progress stories. The
+[dashboard](#dashboard) also offers **Run manager** for projects with a prompt.
 
-Add these settings to the existing `[[projects]]` entry:
+Maistro reads the file for each run. A missing or blank file disables manager
+runs. If you have a `manager_prompt` TOML entry, move its text into the file and
+remove the entry.
+
+Set either of these overrides in the existing `[[projects]]` entry:
 
 ```toml
-manager_prompt = """
-Check the latest changes and report any follow-up.
-"""
 # manager_model = "gpt-6-luna"
 # manager_effort = "medium"
 ```

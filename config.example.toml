@@ -60,8 +60,7 @@ enabled = true
 # Omit both levels for the provider model default and inherited/default effort.
 # worker = "gpt-6-luna"
 # worker_effort = "medium"
-# Optional prompt to run after this project's story queue drains.
-# manager_prompt = "Check the latest changes and report any follow-up."
+# Optional repository-root maistro-manager.md runs after this project's story queue drains.
 # Manager model and effort independently default to the coordinator's settings.
 # manager_model = "gpt-6-luna"
 # manager_effort = "medium"
