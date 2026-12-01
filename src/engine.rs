@@ -768,7 +768,7 @@ async fn notify_finished(client: reqwest::Client, mut url: reqwest::Url, counts:
         .append_pair("body", &body)
         .append_pair(
             "iconUrl",
-            "https://placehold.co/512x512/234c7b/d8ecff?text=M",
+            "https://placehold.co/512x512/234c7b/d8ecff.png?text=M",
         );
     // The webhook URL is a credential. Keep it and any response body out of logs.
     match client.post(url).send().await {

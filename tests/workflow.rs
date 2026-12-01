@@ -1264,8 +1264,8 @@ async fn notify_sends_once_per_completed_story_batch_with_current_global_counts(
         assert_eq!(params["title"], "Maistro");
         assert_eq!(params["body"], expected);
         assert_eq!(
-            reqwest::Url::parse(&params["iconUrl"]).unwrap().scheme(),
-            "https"
+            params["iconUrl"],
+            "https://placehold.co/512x512/234c7b/d8ecff.png?text=M"
         );
         assert!(tokio::time::timeout(quiet, received.recv()).await.is_err());
     };
