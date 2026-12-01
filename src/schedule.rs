@@ -59,6 +59,13 @@ impl Schedule {
         p.generation += 1;
         p.internal = true;
     }
+    pub fn wake_after_initial_poll(&mut self, id: &str) {
+        let p = &self.projects[id];
+        if p.baseline.is_some() || p.periodic.is_some() {
+            self.wake(id);
+        }
+        // Projects waiting for their first poll already have a dirty generation.
+    }
     pub fn pause(&mut self, id: &str) {
         self.projects.get_mut(id).unwrap().paused = true;
     }
@@ -136,6 +143,25 @@ mod tests {
         assert!(follow_up.contains_key("a"));
         s.acknowledge("a", follow_up["a"]);
         assert!(s.ready().is_empty());
+    }
+
+    #[test]
+    fn scheduled_wake_waits_for_the_first_poll_only_on_polled_sources() {
+        let mut s = schedule();
+        s.periodically("b", Duration::from_secs(60));
+        s.acknowledge("b", s.ready()["b"]);
+
+        s.wake_after_initial_poll("a");
+        s.wake_after_initial_poll("b");
+        let ready = s.ready();
+        assert!(!ready.contains_key("a"));
+        assert!(ready.contains_key("b"));
+
+        s.observe("a", [1; 32]);
+        s.acknowledge("a", s.ready()["a"]);
+        assert!(!s.ready().contains_key("a"));
+        s.wake_after_initial_poll("a");
+        assert!(s.ready().contains_key("a"));
     }
 
     #[tokio::test]

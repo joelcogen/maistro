@@ -382,7 +382,8 @@ impl Engine {
                             match dreams.prepare(project, day) {
                                 Ok(Some(_)) => {
                                     scheduled_dreams.insert(id.clone(), day);
-                                    schedule.wake(id);
+                                    // The first poll would invalidate a pass that started before it.
+                                    schedule.wake_after_initial_poll(id);
                                 }
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(project=%id, error=%format!("{error:#}"), "dream discovery failed"),
