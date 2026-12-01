@@ -62,6 +62,7 @@ test('Run manager is available for configured projects and posts only the projec
   const project = data.projects[0];
   project.worker.state = 'idle';
   project.manager = { state: 'idle', configured_model: 'manager-model', configured_effort: 'high' };
+  project.has_manager_prompt = true;
   let release;
   const { nodes, timers } = harness(async (path, options) => {
     if (path === 'api/status') return { ok: true, json: async () => data };
@@ -84,6 +85,10 @@ test('Run manager is available for configured projects and posts only the projec
   await timers.shift().fn();
   assert.equal(button().disabled, true);
   assert.match(nodes.daemon.text, /manager-model · high\nManager running/);
+  project.has_manager_prompt = false;
+  await timers.shift().fn();
+  assert.equal(button(), undefined);
+  assert.match(nodes.daemon.text, /Manager running/);
 });
 
 test('renders stale observations, errors and malicious titles as text', async () => {
@@ -219,6 +224,10 @@ test('Dream now submits the project, shows rejection or success, and disables wh
   });
   await flush();
   const buttons = () => nodes.projects.all().filter(node => node.tag === 'button');
+  assert.equal(buttons().length, 0);
+  project.has_dreams = true;
+  data.projects[1].has_dreams = true;
+  await timers.shift().fn();
   assert.equal(buttons().length, 1);
   assert.equal(buttons()[0].text, 'Dream now');
   const first = buttons()[0].click();
@@ -238,6 +247,9 @@ test('Dream now submits the project, shows rejection or success, and disables wh
   project.worker.state = 'dreaming';
   await timers.shift().fn();
   assert.equal(buttons()[0].disabled, true);
+  project.has_dreams = false;
+  await timers.shift().fn();
+  assert.equal(buttons().length, 0);
 });
 
 test('agents show configured models and effort as text with defaults for omitted settings', async () => {

@@ -126,19 +126,21 @@ function projectCard(project) {
   if (project.enabled) {
     const busy = project.worker.state !== 'idle' || project.manager?.state === 'managing'
       || pendingDreams.has(project.id) || pendingManagers.has(project.id);
-    const checking = pendingDreams.has(project.id);
-    const dream = element('button', checking ? 'Checking…' : 'Dream now', 'btn btn-sm btn-outline-primary');
-    dream.type = 'button';
-    dream.disabled = busy;
-    dream.dataset.statusFocus = JSON.stringify([project.id, 'dream']);
-    dream.setAttribute('aria-label', `Dream now for ${project.id}`);
-    dream.addEventListener('click', () => requestAction(project.id, 'dream', pendingDreams, {
-      pending: `Checking dream eligibility for ${project.id}…`,
-      started: `Dreaming started for ${project.id}.`,
-      failed: `Could not start dreaming for ${project.id}.`
-    }));
-    actions.append(dream);
-    if (project.manager) {
+    if (project.has_dreams) {
+      const checking = pendingDreams.has(project.id);
+      const dream = element('button', checking ? 'Checking…' : 'Dream now', 'btn btn-sm btn-outline-primary');
+      dream.type = 'button';
+      dream.disabled = busy;
+      dream.dataset.statusFocus = JSON.stringify([project.id, 'dream']);
+      dream.setAttribute('aria-label', `Dream now for ${project.id}`);
+      dream.addEventListener('click', () => requestAction(project.id, 'dream', pendingDreams, {
+        pending: `Checking dream eligibility for ${project.id}…`,
+        started: `Dreaming started for ${project.id}.`,
+        failed: `Could not start dreaming for ${project.id}.`
+      }));
+      actions.append(dream);
+    }
+    if (project.has_manager_prompt) {
       const manager = element('button', pendingManagers.has(project.id) ? 'Starting…' : 'Run manager', 'btn btn-sm btn-outline-primary');
       manager.type = 'button';
       manager.disabled = busy;

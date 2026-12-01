@@ -364,7 +364,7 @@ impl Engine {
                     }
                     _ = status_tick.tick() => {
                         if self.config.status.enabled {
-                            diagnostics.refresh_managers(&self.config);
+                            diagnostics.refresh_project_actions(&self.config);
                         }
                         let now = Local::now().naive_local();
                         if dreams.scheduled_minute(now).is_none() {

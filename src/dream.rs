@@ -40,35 +40,46 @@ struct Manifest {
     fingerprints: BTreeMap<String, [u8; 32]>,
 }
 
+pub(crate) fn has_dreams(repo: &Path) -> bool {
+    dream_files(repo).is_ok_and(|files| !files.is_empty())
+}
+
+fn dream_files(repo: &Path) -> Result<Vec<fs::DirEntry>> {
+    let dir = repo.join("dreams");
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "{} must be a directory", dir.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
+            files.push(entry);
+        }
+    }
+    Ok(files)
+}
+
 impl Manifest {
     fn read(repo: &Path) -> Result<Self> {
-        let dir = repo.join("dreams");
         let mut files = Vec::new();
-        match fs::symlink_metadata(&dir) {
-            Ok(metadata) => ensure!(metadata.is_dir(), "{} must be a directory", dir.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    files,
-                    fingerprints: BTreeMap::new(),
-                });
-            }
-            Err(e) => return Err(e.into()),
-        }
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
+        for entry in dream_files(repo)? {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "md") {
-                continue;
-            }
-            let file_type = entry.file_type()?;
-            if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
-                let name = entry.file_name().into_string().map_err(|_| {
-                    anyhow::anyhow!("dream filename in {} must be UTF-8", dir.display())
-                })?;
-                let instructions = fs::read_to_string(&path)
-                    .with_context(|| format!("read {}", path.display()))?;
-                files.push(Dream { name, instructions });
-            }
+            let name = entry.file_name().into_string().map_err(|_| {
+                anyhow::anyhow!(
+                    "dream filename in {} must be UTF-8",
+                    repo.join("dreams").display()
+                )
+            })?;
+            let instructions =
+                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            files.push(Dream { name, instructions });
         }
         files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let fingerprints = files

@@ -1,6 +1,7 @@
 //! Ephemeral display observations. This module has no agent or board client.
 use crate::{
     config::{Agents, Config, Mode, Project},
+    dream,
     model::{Assignment, Outcome},
 };
 use anyhow::{Context, Result};
@@ -179,6 +180,8 @@ pub struct ProjectStatus {
     pub board_url: Option<String>,
     pub story: Option<Story>,
     pub worker: Activity,
+    pub has_dreams: bool,
+    pub has_manager_prompt: bool,
     pub manager: Option<Activity>,
     pub last_outcome: Option<Outcome>,
     pub observation: Observation,
@@ -231,6 +234,8 @@ impl Status {
                     p.worker_effort(&config.agents).map(str::to_owned),
                     p.worker(&config.agents).to_owned(),
                 ),
+                has_dreams: false,
+                has_manager_prompt: false,
                 manager: None,
                 last_outcome: None,
                 polling: Polling {
@@ -276,7 +281,7 @@ impl Status {
             },
         };
         if config.status.enabled {
-            status.refresh_managers(config);
+            status.refresh_project_actions(config);
         }
         status
     }
@@ -446,16 +451,20 @@ impl Status {
         worker.finish("idle", "Dream phase finished");
         worker.last_error = (!completed).then_some("Dream phase failed; see private daemon logs");
     }
-    pub(crate) fn refresh_managers(&mut self, config: &Config) {
+    pub(crate) fn refresh_project_actions(&mut self, config: &Config) {
         for project in &config.projects {
-            let manager = &mut self.project(&project.id).manager;
+            let status = self.project(&project.id);
+            status.has_dreams = project.enabled && dream::has_dreams(&project.repo);
+            let prompt = project.manager_prompt();
+            status.has_manager_prompt = project.enabled && matches!(prompt, Ok(Some(_)));
+            let manager = &mut status.manager;
             if manager
                 .as_ref()
                 .is_some_and(|activity| activity.state == "managing")
             {
                 continue;
             }
-            if matches!(project.manager_prompt(), Ok(None)) {
+            if matches!(prompt, Ok(None)) {
                 *manager = None;
             } else {
                 manager.get_or_insert_with(|| Activity::for_manager(project, &config.agents));
@@ -882,6 +891,51 @@ mod tests {
         });
         r
     }
+
+    #[test]
+    fn project_actions_follow_checkout_files() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let repo = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.status.enabled = true;
+        config.projects[0].repo = repo.path().to_owned();
+        let mut status = Status::new(&config);
+        assert!(!status.snapshot().projects[0].has_dreams);
+        assert!(!status.snapshot().projects[0].has_manager_prompt);
+
+        let dreams = repo.path().join("dreams");
+        fs::create_dir(&dreams).unwrap();
+        status.refresh_project_actions(&config);
+        assert!(!status.snapshot().projects[0].has_dreams);
+
+        fs::write(dreams.join("ignored.txt"), "not a dream").unwrap();
+        fs::create_dir(dreams.join("directory.md")).unwrap();
+        let link = dreams.join("linked.md");
+        symlink("../instructions.md", &link).unwrap();
+        let prompt = repo.path().join("maistro-manager.md");
+        fs::write(&prompt, " \n").unwrap();
+        status.refresh_project_actions(&config);
+        assert!(!status.snapshot().projects[0].has_dreams);
+        assert!(!status.snapshot().projects[0].has_manager_prompt);
+
+        fs::write(repo.path().join("instructions.md"), "A dream").unwrap();
+        fs::write(&prompt, "A manager prompt").unwrap();
+        status.refresh_project_actions(&config);
+        assert!(status.snapshot().projects[0].has_dreams);
+        assert!(status.snapshot().projects[0].has_manager_prompt);
+
+        status.manager_started(&config.projects[0], &config.agents);
+        fs::remove_file(link).unwrap();
+        fs::remove_file(prompt).unwrap();
+        status.refresh_project_actions(&config);
+        let snapshot = status.snapshot();
+        let project = &snapshot.projects[0];
+        assert!(!project.has_dreams);
+        assert!(!project.has_manager_prompt);
+        assert_eq!(project.manager.as_ref().unwrap().state, "managing");
+    }
+
     #[test]
     fn configured_models_and_efforts_survive_status_transitions() {
         let mut config = config();
