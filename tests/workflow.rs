@@ -902,6 +902,8 @@ async fn notify_sends_once_per_completed_story_batch_with_current_global_counts(
         Mode::Master,
         Mode::Master,
         Mode::Master,
+        Mode::Master,
+        Mode::Master,
     ]);
     f.shortcut(1, "shortcut");
     f.config.projects[3].enabled = false;
@@ -911,6 +913,8 @@ async fn notify_sends_once_per_completed_story_batch_with_current_global_counts(
         ("p2", "Backlog"),
         ("p3", "Backlog"),
         ("p4", "Review"),
+        ("p5", "Blocked"),
+        ("p6", "Blocked"),
     ] {
         f.status(id, status);
     }
@@ -979,13 +983,17 @@ async fn notify_sends_once_per_completed_story_batch_with_current_global_counts(
         );
         assert!(tokio::time::timeout(quiet, received.recv()).await.is_err());
     };
-    expect_notification("All work finished\nReview: 2\nBacklog: 1").await;
+    expect_notification("All work finished\nReview: 2\nBacklog: 1\nBlocked: 2").await;
 
     let since = f.events().len();
     f.status("p1", "Done");
     f.status("p4", "Done");
+    f.status("p5", "Done");
+    f.status("p6", "Done");
     assert!(
-        f.wait(|| observed("p1", "done", since) && observed("p4", "done", since))
+        f.wait(|| ["p1", "p4", "p5", "p6"]
+            .into_iter()
+            .all(|id| observed(id, "done", since)))
             .await
     );
     f.status("p2", "Ready");

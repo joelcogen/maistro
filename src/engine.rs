@@ -596,11 +596,14 @@ async fn notify_finished(client: reqwest::Client, mut url: reqwest::Url, counts:
     use std::fmt::Write as _;
 
     let mut body = String::from("All work finished");
-    if counts.review > 0 {
-        write!(body, "\nReview: {}", counts.review).unwrap();
-    }
-    if counts.backlog > 0 {
-        write!(body, "\nBacklog: {}", counts.backlog).unwrap();
+    for (label, count) in [
+        ("Review", counts.review),
+        ("Backlog", counts.backlog),
+        ("Blocked", counts.blocked),
+    ] {
+        if count > 0 {
+            write!(body, "\n{label}: {count}").unwrap();
+        }
     }
     let parameters: Vec<_> = url
         .query_pairs()
