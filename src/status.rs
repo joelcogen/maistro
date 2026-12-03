@@ -139,7 +139,10 @@ impl Activity {
         Self::new(
             if project.enabled { "idle" } else { "disabled" },
             project.manager_effort(agents).map(str::to_owned),
-            project.manager_model(agents).to_owned(),
+            project
+                .manager_model(agents)
+                .unwrap_or("default")
+                .to_owned(),
         )
     }
     fn start(&mut self, state: &'static str) {
@@ -232,7 +235,7 @@ impl Status {
                 worker: Activity::new(
                     if p.enabled { "idle" } else { "disabled" },
                     p.worker_effort(&config.agents).map(str::to_owned),
-                    p.worker(&config.agents).to_owned(),
+                    p.worker(&config.agents).unwrap_or("default").to_owned(),
                 ),
                 has_dreams: false,
                 has_manager_prompt: false,
@@ -269,7 +272,7 @@ impl Status {
                 coordinator: Activity::new(
                     "idle",
                     config.agents.coordinator_effort.clone(),
-                    config.agents.coordinator().to_owned(),
+                    config.agents.coordinator().unwrap_or("default").to_owned(),
                 ),
                 projects,
                 overall: Overall {

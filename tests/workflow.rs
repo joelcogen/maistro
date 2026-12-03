@@ -1,6 +1,6 @@
 use chrono::{Local, NaiveDateTime, TimeDelta, Utc};
 use maistro::{
-    config::{Agents, Config, Mode, Orchestrator, Project, Statuses},
+    config::{Agents, Config, Mode, Orchestrator, Project, Provider, Statuses},
     engine::Engine,
 };
 use serde_json::{Value, json};
@@ -74,6 +74,7 @@ impl Fixture {
                 json!({"id":format!("story-{i}"),"status":"Ready", "mode":mode}),
             );
             projects.push(Project {
+                provider: None,
                 worker: None,
                 worker_effort: None,
                 manager_model: None,
@@ -174,7 +175,13 @@ impl Fixture {
         fs::write(path, config).unwrap();
     }
     fn claude(&mut self) {
-        self.config.agents.provider = maistro::config::Provider::Claude;
+        self.add_claude();
+        self.config.agents.provider = Provider::Claude;
+        // Claude-only mode must not require a Codex installation or login/config.
+        fs::remove_dir_all(&self.config.agents.codex_home).unwrap();
+        self.config.agents.codex = "/nonexistent-codex".into();
+    }
+    fn add_claude(&mut self) {
         let executable = self.temp.path().join("fake-claude");
         fs::copy(&self.config.agents.codex, &executable).unwrap();
         self.config.agents.claude = executable;
@@ -198,9 +205,21 @@ impl Fixture {
             serde_json::to_vec(&connections).unwrap(),
         )
         .unwrap();
-        // Claude mode must not require a Codex installation or login/config.
-        fs::remove_dir_all(&self.config.agents.codex_home).unwrap();
-        self.config.agents.codex = "/nonexistent-codex".into();
+    }
+    fn add_agy(&mut self) {
+        let root = self.temp.path();
+        self.config.agents.agy = root.join("fake-agy");
+        fs::copy(&self.config.agents.codex, &self.config.agents.agy).unwrap();
+        self.config.agents.agy_mcp_config = root.join("agy.json");
+        fs::write(
+            &self.config.agents.agy_mcp_config,
+            json!({"mcpServers": {
+                "appflowy": {"command": "python3", "args": [root.join("mcp.py"), root]},
+                "unused": {"command": "false"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
     }
     fn workflow_selector(&mut self, index: usize, by_id: bool) {
         let project = &mut self.config.projects[index];
@@ -1521,9 +1540,9 @@ async fn cancellation_stops_active_worker_and_preserves_user_status() {
         f.status("p0", "Cancelled");
         let stopped = f
             .wait(|| {
-                f.events()
-                    .iter()
-                    .any(|e| e["kind"] == "stopped" && e["model"] == f.config.agents.worker())
+                f.events().iter().any(|e| {
+                    e["kind"] == "stopped" && e["model"].as_str() == f.config.agents.worker()
+                })
             })
             .await;
         f.stop(token, job).await;
@@ -1588,7 +1607,7 @@ async fn worker_timeout_is_reported_as_blocked_and_not_retried_automatically() {
         assert!(
             f.events()
                 .iter()
-                .any(|e| e["kind"] == "stopped" && e["model"] == f.config.agents.worker())
+                .any(|e| e["kind"] == "stopped" && e["model"].as_str() == f.config.agents.worker())
         );
     }
 }
@@ -2094,7 +2113,7 @@ async fn shortcut_archive_cancellation_preserves_status_with_cancelled_disabled(
         .wait(|| {
             f.events()
                 .iter()
-                .any(|e| e["kind"] == "stopped" && e["model"] == f.config.agents.worker())
+                .any(|e| e["kind"] == "stopped" && e["model"].as_str() == f.config.agents.worker())
         })
         .await;
     f.stop(token, job).await;
@@ -2263,6 +2282,100 @@ async fn effort_overrides_reach_each_role_and_logs_for_both_providers() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn mixed_providers_deliver_stories_and_route_project_dreams_and_managers() {
+    for (coordinator, coordinator_model) in
+        [(Provider::Codex, Some("gpt-6-luna")), (Provider::Agy, None)]
+    {
+        let mut f = Fixture::new(&[Mode::Master; 3]);
+        f.add_claude();
+        f.add_agy();
+        f.config.agents.coordinator_provider = Some(coordinator);
+        f.config.agents.worker_effort = Some("ultra".into());
+        f.config.projects[1].provider = Some(Provider::Claude);
+        f.config.projects[2].provider = Some(Provider::Agy);
+        f.config.projects[2].worker_effort = Some("medium".into());
+        // Codex effort must not require support for --effort in Claude.
+        f.touch("no-effort-flag");
+        fs::write(
+            f.temp.path().join("project-settings.json"),
+            json!({"p0": ["gpt-6-astra", "ultra"], "p1": ["opus", null], "p2": [null, "medium"]})
+                .to_string(),
+        )
+        .unwrap();
+        let p2 = &f.config.projects[2];
+        let manager_prompt = "Manager fixture\nCheck the project.\n";
+        fs::write(p2.repo.join("maistro-manager.md"), manager_prompt).unwrap();
+        fs::write(
+            f.temp.path().join("manager-settings.json"),
+            json!({"p2": [manager_prompt, coordinator_model, null]}).to_string(),
+        )
+        .unwrap();
+        write_dream(p2, "fixture.md", "no changes");
+        f.manual_dreams();
+        Engine::new(f.config.clone()).validate().await.unwrap();
+
+        let (cancel, job) = f.start();
+        let delivered = f
+            .wait(|| {
+                f.board()
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|story| story["status"] == "Done")
+                    && f.events().iter().any(|e| e["kind"] == "manager_finish")
+            })
+            .await;
+        if delivered {
+            let response = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let response = f.request_dream("p2").await;
+                    if response.0 != 409 {
+                        break response;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.0, 202, "{response:?}");
+            let status = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let status = f.status_snapshot().await;
+                    if status["projects"][2]["worker"]["latest_event"] == "Dream phase finished" {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(status["projects"][2]["worker"]["last_error"].is_null());
+        }
+        f.stop(cancel, job).await;
+        assert!(delivered, "{:?}", f.events());
+        let events = f.events();
+        for (project, provider) in [("p0", "codex"), ("p1", "claude"), ("p2", "agy")] {
+            assert!(events.iter().any(|e| e["kind"] == "worker_start"
+                && e["project"] == project
+                && e["provider"] == provider));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "coordinator" && e["provider"] == coordinator.name())
+        );
+        assert!(events.iter().any(|e| e["kind"] == "manager_start"
+            && e["project"] == "p2"
+            && e["provider"] == coordinator.name()));
+        assert!(
+            events.iter().any(|e| e["kind"] == "dream_start"
+                && e["project"] == "p2"
+                && e["provider"] == "agy")
+        );
     }
 }
 

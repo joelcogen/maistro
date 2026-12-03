@@ -88,9 +88,9 @@ See [GitHub token setup](README.md#github-token).
 
 ## Agent execution
 
-Both providers share GitHub authentication, timeouts, process-group
+Providers share GitHub authentication, timeouts, process-group
 cancellation, structured-result validation, and Git delivery and recovery rules.
-Maistro disables hooks and agent spawning in both roles.
+Maistro disables hooks and agent spawning for its invocations.
 
 Claude runs use `--print --output-format stream-json --json-schema` with session
 persistence disabled. Claude workers inherit normal Claude settings and
@@ -99,6 +99,12 @@ configuration loads non-source connections from `claude_mcp_config` and adds the
 selected project source for dream workers. Repository and plugin MCP entries are
 excluded. Codex workers use their normal tools, configuration, environment, and
 network with noninteractive permissions and full filesystem access.
+
+Antigravity receives a prompt over streaming JSON and returns its structured
+result in the final event. Maistro gives it a temporary agent profile with
+role-specific tools and MCP connections. Workers have the checkout as an
+additional workspace. The coordinator and Rust poller use the coordinator
+provider's connections, and worker providers can differ by project.
 
 ### Custom agent prompts
 
@@ -112,7 +118,7 @@ project and path. Keep secrets out of prompts.
 ### Configured effort
 
 Agent-start logs and the dashboard show the effort selected from
-[Maistro's configuration](README.md#global-provider-models-and-effort), or
+[Maistro's configuration](README.md#providers-models-and-effort), or
 `inherited/default` when both levels leave it to the CLI. When Maistro passes
 `--effort` to Claude Code, it removes `CLAUDE_CODE_EFFORT_LEVEL` from that
 invocation's environment so the flag takes effect. Otherwise it leaves the

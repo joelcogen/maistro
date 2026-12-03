@@ -484,22 +484,22 @@ args = ["--fixture"]
 }
 
 #[test]
-fn provider_and_models_are_global_with_compatible_defaults() {
+fn existing_provider_configs_keep_their_models_and_defaults() {
     use maistro::config::Provider;
     let project = "[[projects]]\nid='p'\nrepo='/tmp'\nappflowy_page='Stories'\nmode='master'\nbase_branch='main'\n";
     let config: Config = toml::from_str(project).unwrap();
     assert_eq!(config.agents.provider, Provider::Codex);
-    assert_eq!(config.agents.coordinator(), "gpt-6-luna");
-    assert_eq!(config.agents.worker(), "gpt-6-astra");
+    assert_eq!(config.agents.coordinator(), Some("gpt-6-luna"));
+    assert_eq!(config.agents.worker(), Some("gpt-6-astra"));
     let config: Config =
         toml::from_str(&format!("[agents]\nprovider='claude'\n{project}")).unwrap();
-    assert_eq!(config.agents.coordinator(), "haiku");
-    assert_eq!(config.agents.worker(), "opus");
+    assert_eq!(config.agents.coordinator(), Some("haiku"));
+    assert_eq!(config.agents.worker(), Some("opus"));
     for provider in ["codex", "claude"] {
         let config: Config = toml::from_str(&format!("[agents]\nprovider='{provider}'\ncoordinator='custom-coordinator'\nworker='custom-worker'\n{project}")).unwrap();
         config.validate().unwrap();
-        assert_eq!(config.agents.coordinator(), "custom-coordinator");
-        assert_eq!(config.agents.worker(), "custom-worker");
+        assert_eq!(config.agents.coordinator(), Some("custom-coordinator"));
+        assert_eq!(config.agents.worker(), Some("custom-worker"));
         for field in ["coordinator", "worker"] {
             for value in ["", "   ", "--bad-option", "bad\\nmodel"] {
                 let config: Config = toml::from_str(&format!(
@@ -513,7 +513,7 @@ fn provider_and_models_are_global_with_compatible_defaults() {
     }
     assert!(toml::from_str::<Config>(&format!("[agents]\nprovider='other'\n{project}")).is_err());
     for field in [
-        "provider='claude'",
+        "provider='unknown'",
         "coordinator='other'",
         "coordinator_effort='low'",
     ] {
@@ -798,7 +798,7 @@ fn project_worker_settings_inherit_independently_and_validate() {
                     assert_eq!(serialized["worker_effort"], serde_json::json!(effort));
                     assert_eq!(
                         p.worker(&config.agents),
-                        model.unwrap_or(if global { "custom-global" } else { default })
+                        Some(model.unwrap_or(if global { "custom-global" } else { default }))
                     );
                     assert_eq!(
                         p.worker_effort(&config.agents),
@@ -829,6 +829,61 @@ fn project_worker_settings_inherit_independently_and_validate() {
 }
 
 #[test]
+fn coordinator_and_project_providers_validate_settings_independently() {
+    use maistro::config::Provider;
+    let text = "
+[agents]
+provider = 'codex'
+coordinator_provider = 'claude'
+coordinator = 'sonnet'
+coordinator_effort = 'low'
+worker = 'gpt-6-astra'
+worker_effort = 'ultra'
+[[projects]]
+id = 'p'
+repo = '/tmp'
+appflowy_page = 'Stories'
+mode = 'master'
+base_branch = 'main'
+provider = 'agy'
+";
+    let config: Config = toml::from_str(text).unwrap();
+    config.validate().unwrap();
+    let project = &config.projects[0];
+    assert_eq!(config.agents.coordinator_provider(), Provider::Claude);
+    assert_eq!(project.worker_provider(&config.agents), Provider::Agy);
+    assert_eq!(project.worker(&config.agents), None);
+    assert_eq!(project.worker_effort(&config.agents), None);
+    assert_eq!(project.manager_model(&config.agents), Some("sonnet"));
+    assert_eq!(project.manager_effort(&config.agents), Some("low"));
+
+    for (text, field) in [
+        (
+            text.replace("coordinator = 'sonnet'", "coordinator = 'gpt-6-luna'"),
+            "agents.coordinator",
+        ),
+        (
+            text.replace(
+                "provider = 'agy'",
+                "provider = 'claude'\nworker = 'gpt-6-astra'",
+            ),
+            "projects.p.worker",
+        ),
+        (
+            format!("{text}worker_effort = 'ultra'\n"),
+            "projects.p.worker_effort",
+        ),
+        (
+            format!("{text}manager_effort = 'ultra'\n"),
+            "projects.p.manager_effort",
+        ),
+    ] {
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(config.validate().unwrap_err().to_string().contains(field));
+    }
+}
+
+#[test]
 fn manager_configuration_inherits_coordinator_settings() {
     let project = "[agents]\nprovider='claude'\ncoordinator='custom-coordinator'\ncoordinator_effort='low'\nworker_effort='high'\n[[projects]]\nid='p'\nrepo='/tmp'\nappflowy_page='Stories'\nmode='master'\nbase_branch='main'\n";
     for (settings, model, effort) in [
@@ -839,7 +894,7 @@ fn manager_configuration_inherits_coordinator_settings() {
         let config: Config = toml::from_str(&format!("{project}{settings}")).unwrap();
         config.validate().unwrap();
         let p = &config.projects[0];
-        assert_eq!(p.manager_model(&config.agents), model);
+        assert_eq!(p.manager_model(&config.agents), Some(model));
         assert_eq!(p.manager_effort(&config.agents), Some(effort));
     }
     for (field, invalid) in [

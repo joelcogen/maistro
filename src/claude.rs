@@ -1,7 +1,7 @@
 //! Claude Code print-mode adapter. Authentication stays with the user's CLI.
 use crate::{
     agent::{Invocation, source_tools},
-    config::{Config, Project},
+    config::{Config, Project, Provider},
     github, process, vaultite,
 };
 use anyhow::{Context, Result, ensure};
@@ -11,13 +11,19 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 fn servers(config: &Config) -> Result<Map<String, Value>> {
-    let bytes = std::fs::read(&config.agents.claude_mcp_config)
-        .context("read agents.claude_mcp_config (user-scoped Claude MCP JSON)")?;
+    let bytes = match std::fs::read(&config.agents.claude_mcp_config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        result => result.context("read agents.claude_mcp_config (user-scoped Claude MCP JSON)")?,
+    };
     let value: Value = serde_json::from_slice(&bytes).context("invalid Claude MCP JSON")?;
     value["mcpServers"]
         .as_object()
         .cloned()
         .context("Claude MCP configuration needs a top-level mcpServers object")
+}
+
+pub(crate) fn validate_source(config: &Config, project: &Project) -> Result<()> {
+    server(config, project).map(|_| ())
 }
 
 fn server(config: &Config, project: &Project) -> Result<Value> {
@@ -107,13 +113,7 @@ pub(crate) async fn validate(config: &Config) -> Result<()> {
     let mut cmd = Command::new(&config.agents.claude);
     cmd.arg("--help");
     let help = process::checked(cmd, Duration::from_secs(15)).await?;
-    if config.agents.coordinator_effort.is_some()
-        || config.agents.worker_effort.is_some()
-        || config
-            .projects
-            .iter()
-            .any(|p| p.worker_effort.is_some() || p.manager_effort.is_some())
-    {
+    if config.uses_effort(Provider::Claude) {
         ensure!(
             help.contains("--effort"),
             "installed Claude Code lacks --effort; upgrade it or omit agents.coordinator_effort, agents.worker_effort, projects[].worker_effort and projects[].manager_effort"
@@ -146,13 +146,6 @@ pub(crate) async fn validate(config: &Config) -> Result<()> {
         status["loggedIn"] == true,
         "Claude Code is not logged in; authenticate before starting Maistro"
     );
-    for project in config.projects.iter().filter(|p| p.enabled) {
-        if project.is_shortcut() {
-            server(config, project)?;
-        } else {
-            poll_config(config, project)?;
-        }
-    }
     Ok(())
 }
 
@@ -182,7 +175,7 @@ pub(crate) async fn invoke(
             "--verbose",
             "--no-session-persistence",
             "--model",
-            model,
+            model.context("missing Claude model")?,
         ])
         .args([
             "--strict-mcp-config",

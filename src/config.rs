@@ -78,6 +78,7 @@ impl Orchestrator {
 #[serde(default, deny_unknown_fields)]
 pub struct Agents {
     pub provider: Provider,
+    pub coordinator_provider: Option<Provider>,
     /// Model IDs/aliases understood by the selected CLI; omitted values use provider defaults.
     pub coordinator: Option<String>,
     pub worker: Option<String>,
@@ -89,6 +90,8 @@ pub struct Agents {
     pub claude_mcp_config: PathBuf,
     pub codex: PathBuf,
     pub codex_home: PathBuf,
+    pub agy: PathBuf,
+    pub agy_mcp_config: PathBuf,
     pub mcp_server: String,
     pub github_token_file: PathBuf,
 }
@@ -96,6 +99,7 @@ impl Default for Agents {
     fn default() -> Self {
         Self {
             provider: Provider::Codex,
+            coordinator_provider: None,
             coordinator: None,
             worker: None,
             coordinator_effort: None,
@@ -106,50 +110,81 @@ impl Default for Agents {
             codex_home: std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("~/.codex")),
+            agy: "agy".into(),
+            agy_mcp_config: "~/.gemini/config/mcp_config.json".into(),
             mcp_server: "appflowy".into(),
             github_token_file: "~/.config/maistro/github-token".into(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     #[default]
     Codex,
     Claude,
+    Agy,
 }
 impl Agents {
-    pub fn validate_efforts(&self) -> Result<()> {
-        for (name, effort) in [
-            ("coordinator_effort", &self.coordinator_effort),
-            ("worker_effort", &self.worker_effort),
+    pub fn coordinator_provider(&self) -> Provider {
+        self.coordinator_provider.unwrap_or(self.provider)
+    }
+
+    fn validate_settings(&self) -> Result<()> {
+        for (role, provider, model, effort) in [
+            (
+                "coordinator",
+                self.coordinator_provider(),
+                self.coordinator(),
+                &self.coordinator_effort,
+            ),
+            ("worker", self.provider, self.worker(), &self.worker_effort),
         ] {
-            self.provider
-                .validate_effort(&format!("agents.{name}"), effort.as_deref())?;
+            if let Some(model) = model {
+                provider.validate_model(&format!("agents.{role}"), model)?;
+            }
+            provider.validate_effort(&format!("agents.{role}_effort"), effort.as_deref())?;
         }
         Ok(())
     }
 
-    pub fn coordinator(&self) -> &str {
-        self.coordinator.as_deref().unwrap_or(match self.provider {
-            Provider::Codex => "gpt-6-luna",
-            Provider::Claude => "haiku",
-        })
+    pub fn coordinator(&self) -> Option<&str> {
+        self.coordinator
+            .as_deref()
+            .or(match self.coordinator_provider() {
+                Provider::Codex => Some("gpt-6-luna"),
+                Provider::Claude => Some("haiku"),
+                Provider::Agy => None,
+            })
     }
-    pub fn worker(&self) -> &str {
-        self.worker.as_deref().unwrap_or(match self.provider {
-            Provider::Codex => "gpt-6-astra",
-            Provider::Claude => "opus",
-        })
+    pub fn worker(&self) -> Option<&str> {
+        self.worker.as_deref().or(self.provider.default_worker())
+    }
+
+    pub fn executable(&self, provider: Provider) -> &Path {
+        match provider {
+            Provider::Codex => &self.codex,
+            Provider::Claude => &self.claude,
+            Provider::Agy => &self.agy,
+        }
     }
 }
 
 impl Provider {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn default_worker(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("gpt-6-astra"),
+            Self::Claude => Some("opus"),
+            Self::Agy => None,
         }
     }
 
@@ -158,7 +193,7 @@ impl Provider {
             Self::Codex => &[
                 "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
             ],
-            Self::Claude => &["low", "medium", "high", "xhigh", "max"],
+            Self::Claude | Self::Agy => &["low", "medium", "high", "xhigh", "max"],
         };
         if let Some(effort) = effort {
             ensure!(
@@ -194,6 +229,8 @@ impl Provider {
                     .contains(&model)
             }
             Self::Claude => model.starts_with("gpt-") || ["o1", "o3", "o4-mini"].contains(&model),
+            // Antigravity's available model slugs depend on the account and backend.
+            Self::Agy => false,
         };
         ensure!(
             !incompatible,
@@ -215,7 +252,8 @@ pub enum Mode {
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub id: String,
-    /// Independent overrides of agents.worker and agents.worker_effort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
     pub worker: Option<String>,
     pub worker_effort: Option<String>,
     /// Independent overrides of the coordinator's model and effort.
@@ -250,18 +288,27 @@ pub struct Project {
     pub statuses: Statuses,
 }
 impl Project {
-    pub fn worker<'a>(&'a self, agents: &'a Agents) -> &'a str {
-        self.worker.as_deref().unwrap_or_else(|| agents.worker())
+    pub fn worker_provider(&self, agents: &Agents) -> Provider {
+        self.provider.unwrap_or(agents.provider)
+    }
+    pub fn worker<'a>(&'a self, agents: &'a Agents) -> Option<&'a str> {
+        let provider = self.worker_provider(agents);
+        self.worker.as_deref().or(if provider == agents.provider {
+            agents.worker()
+        } else {
+            provider.default_worker()
+        })
     }
     pub fn worker_effort<'a>(&'a self, agents: &'a Agents) -> Option<&'a str> {
-        self.worker_effort
+        self.worker_effort.as_deref().or(agents
+            .worker_effort
             .as_deref()
-            .or(agents.worker_effort.as_deref())
+            .filter(|_| self.worker_provider(agents) == agents.provider))
     }
-    pub fn manager_model<'a>(&'a self, agents: &'a Agents) -> &'a str {
+    pub fn manager_model<'a>(&'a self, agents: &'a Agents) -> Option<&'a str> {
         self.manager_model
             .as_deref()
-            .unwrap_or_else(|| agents.coordinator())
+            .or_else(|| agents.coordinator())
     }
     pub fn manager_effort<'a>(&'a self, agents: &'a Agents) -> Option<&'a str> {
         self.manager_effort
@@ -282,21 +329,20 @@ impl Project {
         }
     }
     pub fn validate_agent_settings(&self, agents: &Agents) -> Result<()> {
+        let worker_provider = self.worker_provider(agents);
+        let coordinator_provider = agents.coordinator_provider();
         if let Some(model) = &self.worker {
-            agents
-                .provider
-                .validate_model(&format!("projects.{}.worker", self.id), model)?;
+            worker_provider.validate_model(&format!("projects.{}.worker", self.id), model)?;
         }
-        agents.provider.validate_effort(
+        worker_provider.validate_effort(
             &format!("projects.{}.worker_effort", self.id),
             self.worker_effort.as_deref(),
         )?;
         if let Some(model) = &self.manager_model {
-            agents
-                .provider
+            coordinator_provider
                 .validate_model(&format!("projects.{}.manager_model", self.id), model)?;
         }
-        agents.provider.validate_effort(
+        coordinator_provider.validate_effort(
             &format!("projects.{}.manager_effort", self.id),
             self.manager_effort.as_deref(),
         )
@@ -415,6 +461,7 @@ impl Config {
         let root = path.parent().unwrap();
         config.orchestrator.runtime_dir = resolve(&config.orchestrator.runtime_dir, root)?;
         config.agents.claude_mcp_config = resolve(&config.agents.claude_mcp_config, root)?;
+        config.agents.agy_mcp_config = resolve(&config.agents.agy_mcp_config, root)?;
         config.agents.codex_home = resolve(&config.agents.codex_home, root)?;
         config.agents.github_token_file = resolve(&config.agents.github_token_file, root)?;
         if config.agents.codex.components().count() > 1 {
@@ -422,6 +469,9 @@ impl Config {
         }
         if config.agents.claude.components().count() > 1 {
             config.agents.claude = resolve(&config.agents.claude, root)?;
+        }
+        if config.agents.agy.components().count() > 1 {
+            config.agents.agy = resolve(&config.agents.agy, root)?;
         }
         for p in &mut config.projects {
             if let Some(path) = &p.shortcut_token_file {
@@ -439,8 +489,48 @@ impl Config {
         config.validate()?;
         Ok(config)
     }
+    pub(crate) fn validate_agent_settings(&self) -> Result<()> {
+        self.agents.validate_settings()?;
+        for project in &self.projects {
+            project.validate_agent_settings(&self.agents)?;
+        }
+        for provider in [Provider::Codex, Provider::Claude, Provider::Agy] {
+            if self.uses_provider(provider) {
+                ensure!(
+                    !self.agents.executable(provider).as_os_str().is_empty(),
+                    "agents.{} executable must not be empty",
+                    provider.name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn uses_provider(&self, provider: Provider) -> bool {
+        self.agents.coordinator_provider() == provider
+            || self
+                .projects
+                .iter()
+                .any(|p| p.enabled && p.worker_provider(&self.agents) == provider)
+    }
+
+    pub(crate) fn uses_effort(&self, provider: Provider) -> bool {
+        let agents = &self.agents;
+        (agents.coordinator_provider() == provider
+            && (agents.coordinator_effort.is_some()
+                || self
+                    .projects
+                    .iter()
+                    .any(|p| p.enabled && p.manager_effort.is_some())))
+            || self.projects.iter().any(|p| {
+                p.enabled
+                    && p.worker_provider(agents) == provider
+                    && p.worker_effort(agents).is_some()
+            })
+    }
+
     pub fn validate(&self) -> Result<()> {
-        self.agents.validate_efforts()?;
+        self.validate_agent_settings()?;
         crate::dream::parse_time(&self.orchestrator.dream_time)?;
         self.orchestrator.notification_url()?;
         ensure!(
@@ -458,28 +548,11 @@ impl Config {
             identifier(&self.agents.mcp_server),
             "invalid MCP server name"
         );
-        for (name, model) in [
-            ("coordinator", self.agents.coordinator()),
-            ("worker", self.agents.worker()),
-        ] {
-            self.agents
-                .provider
-                .validate_model(&format!("agents.{name}"), model)?;
-        }
-        let executable = match self.agents.provider {
-            Provider::Codex => &self.agents.codex,
-            Provider::Claude => &self.agents.claude,
-        };
-        ensure!(
-            !executable.as_os_str().is_empty(),
-            "agent executable must not be empty"
-        );
         let mut ids = HashSet::new();
         let mut repos = HashSet::new();
         let mut servers = std::collections::HashMap::new();
         let mut vaultite_bases = HashSet::new();
         for p in &self.projects {
-            p.validate_agent_settings(&self.agents)?;
             ensure!(
                 identifier(&p.id) && ids.insert(&p.id),
                 "invalid or duplicate project ID: {}",

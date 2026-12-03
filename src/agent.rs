@@ -29,11 +29,18 @@ impl<'a> Invocation<'a> {
         }
     }
 
+    fn provider(self, config: &Config) -> Provider {
+        match self {
+            Self::Coordinator(_) | Self::Manager(_) => config.agents.coordinator_provider(),
+            Self::Story(p) | Self::Dream(p) => p.worker_provider(&config.agents),
+        }
+    }
+
     pub fn settings(
         self,
         config: &'a Config,
         temporary: &'a Path,
-    ) -> (String, &'a str, Option<&'a str>, &'a Path, Duration) {
+    ) -> (String, Option<&'a str>, Option<&'a str>, &'a Path, Duration) {
         let agents = &config.agents;
         let worker_timeout = Duration::from_secs(config.orchestrator.worker_timeout_seconds);
         match self {
@@ -74,12 +81,15 @@ impl AgentRunner {
 
     /// Reuse the selected server transport/auth; expose only coordination tools.
     pub fn mcp_config(&self, project: &Project) -> Result<toml::Value> {
-        if self.config.agents.provider == Provider::Claude {
-            return crate::claude::poll_config(&self.config, project);
+        match self.config.agents.coordinator_provider() {
+            Provider::Codex => self.codex_mcp_config(project),
+            Provider::Claude => crate::claude::poll_config(&self.config, project),
+            Provider::Agy => crate::agy::poll_config(&self.config, project),
         }
-        let config: toml::Value = toml::from_str(&std::fs::read_to_string(
-            self.config.agents.codex_home.join("config.toml"),
-        )?)?;
+    }
+
+    fn codex_mcp_config(&self, project: &Project) -> Result<toml::Value> {
+        let config = self.codex_user_config()?;
         let mut server = config
             .get("mcp_servers")
             .and_then(|v| v.get(project.mcp_server(&self.config.agents)))
@@ -126,17 +136,55 @@ impl AgentRunner {
         Ok(server)
     }
 
-    pub async fn validate_cli(&self) -> Result<()> {
-        self.config.agents.validate_efforts()?;
-        for p in &self.config.projects {
-            p.validate_agent_settings(&self.config.agents)?;
+    fn codex_user_config(&self) -> Result<toml::Value> {
+        let path = self.config.agents.codex_home.join("config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(config) => toml::from_str(&config).context("invalid Codex configuration"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(toml::Value::Table(Default::default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
         }
+    }
+
+    pub async fn validate_cli(&self) -> Result<()> {
+        self.config.validate_agent_settings()?;
         if self.config.requires_github_token() {
             github::read_token(&self.config.agents.github_token_file)?;
         }
-        if self.config.agents.provider == Provider::Claude {
-            return crate::claude::validate(&self.config).await;
+        if self.config.uses_provider(Provider::Codex) {
+            self.validate_codex().await?;
         }
+        if self.config.uses_provider(Provider::Claude) {
+            crate::claude::validate(&self.config).await?;
+        }
+        if self.config.uses_provider(Provider::Agy) {
+            crate::agy::validate(&self.config).await?;
+        }
+        let coordinator = self.config.agents.coordinator_provider();
+        for project in self.config.projects.iter().filter(|p| p.enabled) {
+            if project.is_shortcut() {
+                self.validate_agent_mcp(coordinator, project)?;
+            } else {
+                self.mcp_config(project)?;
+            }
+            let worker = project.worker_provider(&self.config.agents);
+            if !project.is_vaultite() && worker != coordinator && dream::has_dreams(&project.repo) {
+                self.validate_agent_mcp(worker, project)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_agent_mcp(&self, provider: Provider, project: &Project) -> Result<()> {
+        match provider {
+            Provider::Codex => self.codex_mcp_config(project).map(drop),
+            Provider::Claude => crate::claude::validate_source(&self.config, project),
+            Provider::Agy => crate::agy::validate_source(&self.config, project),
+        }
+    }
+
+    async fn validate_codex(&self) -> Result<()> {
         let mut cmd = Command::new(&self.config.agents.codex);
         cmd.args(["exec", "--help"]);
         let help = process::checked(cmd, Duration::from_secs(15)).await?;
@@ -152,9 +200,6 @@ impl AgentRunner {
         cmd.args(["login", "status"])
             .env("CODEX_HOME", &self.config.agents.codex_home);
         process::checked(cmd, Duration::from_secs(15)).await?;
-        for project in self.config.projects.iter().filter(|p| p.enabled) {
-            self.mcp_config(project)?;
-        }
         Ok(())
     }
 
@@ -165,13 +210,25 @@ impl AgentRunner {
         schema: Option<Value>,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        self.config.agents.validate_efforts()?;
-        for p in &self.config.projects {
-            p.validate_agent_settings(&self.config.agents)?;
+        self.config.validate_agent_settings()?;
+        match invocation.provider(&self.config) {
+            Provider::Codex => self.invoke_codex(invocation, prompt, schema, cancel).await,
+            Provider::Claude => {
+                crate::claude::invoke(&self.config, invocation, prompt, schema, cancel).await
+            }
+            Provider::Agy => {
+                crate::agy::invoke(&self.config, invocation, prompt, schema, cancel).await
+            }
         }
-        if self.config.agents.provider == Provider::Claude {
-            return crate::claude::invoke(&self.config, invocation, prompt, schema, cancel).await;
-        }
+    }
+
+    async fn invoke_codex(
+        &self,
+        invocation: Invocation<'_>,
+        prompt: &str,
+        schema: Option<Value>,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
         let project = invocation.project();
         let runtime = &self.config.orchestrator.runtime_dir;
         let log_dir = runtime.join("logs");
@@ -199,7 +256,7 @@ impl AgentRunner {
                 "never",
                 "--skip-git-repo-check",
                 "-m",
-                model,
+                model.context("missing Codex model")?,
                 "-C",
             ])
             .arg(cwd);
@@ -247,6 +304,7 @@ impl AgentRunner {
             if let Invocation::Dream(project) = invocation
                 && !project.is_vaultite()
             {
+                self.codex_mcp_config(project)?;
                 let name = project.mcp_server(&self.config.agents);
                 servers.remove(name);
                 // Inherit transport and authentication from the user config.
@@ -273,9 +331,7 @@ impl AgentRunner {
             }
             // An absent server must not become an incomplete entry containing only
             // enabled=false: Codex still deserializes its transport configuration.
-            let user_config: toml::Value = toml::from_str(&std::fs::read_to_string(
-                self.config.agents.codex_home.join("config.toml"),
-            )?)?;
+            let user_config = self.codex_user_config()?;
             servers.retain(|name| {
                 user_config
                     .get("mcp_servers")
@@ -308,14 +364,14 @@ impl AgentRunner {
                         "-c",
                         &format!(
                             "mcp_servers.{server}={}",
-                            inline_toml(&self.mcp_config(project)?)?
+                            inline_toml(&self.codex_mcp_config(project)?)?
                         ),
                     ]);
                 }
             }
         }
         cmd.arg("-");
-        tracing::info!(role, model, configured_effort=effort.unwrap_or("inherited/default"), log=%log.display(), "agent starting");
+        tracing::info!(role, model, configured_effort=effort.unwrap_or("inherited/default"), provider="codex", log=%log.display(), "agent starting");
         let result = process::run(cmd, prompt, timeout, cancel, Some(&log))
             .await
             .with_context(|| format!("{role}: agent failed; inspect {}", log.display()))?;
@@ -954,7 +1010,9 @@ pub(crate) fn source_tools(
     (reads, writes)
 }
 
-fn dream_source_tools(project: &Project) -> (&'static [&'static str], &'static [&'static str]) {
+pub(crate) fn dream_source_tools(
+    project: &Project,
+) -> (&'static [&'static str], &'static [&'static str]) {
     if project.is_shortcut() {
         (
             &[

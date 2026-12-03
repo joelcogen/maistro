@@ -18,22 +18,24 @@ dream_time = "03:00"
 # runtime_dir = "~/.local/state/maistro"
 
 [agents]
-# Provider is global; projects can independently override worker model and effort.
-provider = "codex" # "codex" or "claude" (Claude Code CLI)
-# Omit models for provider defaults: Codex gpt-6-luna/gpt-6-astra; Claude haiku/opus.
+provider = "codex" # Default provider: "codex", "claude", or "agy"
+# coordinator_provider = "codex" # Omit to use agents.provider.
+# Default models: Codex gpt-6-luna/gpt-6-astra, Claude haiku/opus, or agy's CLI model.
 # coordinator = "gpt-6-luna" # Coordinator
 # worker = "gpt-6-astra" # Implementation workers
 # Optional effort overrides; omit to preserve inherited configuration/provider defaults.
 # Codex: none, minimal, low, medium, high, xhigh, max, ultra.
-# Claude: low, medium, high, xhigh, max (requires CLI --effort support).
+# Claude and agy: low, medium, high, xhigh, max (requires CLI --effort support).
 # Available levels also depend on the selected model and CLI version.
 # coordinator_effort = "low" # Coordinator
 # worker_effort = "high" # Implementation workers
-# Uses the selected CLI's existing login and source MCP connections.
+# CLI authentication is independent. Polling uses the coordinator provider's MCP setup.
 # codex = "/home/you/.local/bin/codex"
 # codex_home = "~/.codex"
 # claude = "/home/you/.local/bin/claude"
 # claude_mcp_config = "~/.claude.json" # JSON with top-level mcpServers; user scope
+# agy = "/home/you/.local/bin/agy"
+# agy_mcp_config = "~/.gemini/config/mcp_config.json"
 # Fallback MCP entry for AppFlowy projects.
 mcp_server = "appflowy"
 # Private file created by install.sh for projects with a named remote.
@@ -56,12 +58,13 @@ mode = "pr" # "pr": push a story branch and open a PR. "master": deliver on base
 base_branch = "main" # May be main, master, or another branch.
 remote = "origin" # Default. Set false in master mode to commit locally without a remote.
 enabled = true
-# Optional overrides of agents.worker and agents.worker_effort, independently.
-# Omit both levels for the provider model default and inherited/default effort.
+# provider = "claude" # Story and dream worker provider. Defaults to agents.provider.
+# Model and effort inherit agents.worker and agents.worker_effort only when
+# the project uses agents.provider. Other providers use their own defaults.
 # worker = "gpt-6-luna"
 # worker_effort = "medium"
 # Optional repository-root maistro-manager.md runs after this project's story queue drains.
-# Manager model and effort independently default to the coordinator's settings.
+# Managers use the coordinator provider. Model and effort default to its settings.
 # manager_model = "gpt-6-luna"
 # manager_effort = "medium"
 # Optional repository-root maistro-coordinator.md and maistro-worker.md add

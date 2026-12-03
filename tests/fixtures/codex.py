@@ -12,6 +12,14 @@ import time
 ROOT = Path(__ROOT__)
 args = sys.argv[1:]
 claude = Path(sys.argv[0]).name == 'fake-claude'
+agy = Path(sys.argv[0]).name == 'fake-agy'
+provider = 'agy' if agy else 'claude' if claude else 'codex'
+if agy and args == ['--help']:
+    print('--agent --add-dir --disable-slash-commands --input-format --output-format --json-schema --model --settings --dangerously-skip-permissions --effort', file=sys.stderr)
+    sys.exit(0)
+if agy and args == ['models']:
+    print('gemini-fixture')
+    sys.exit(0)
 if args == ['exec', '--help']:
     assert not claude
     print('--json --output-schema --ephemeral --ignore-user-config')
@@ -29,12 +37,39 @@ if args == ['auth', 'status']:
     assert claude
     print(json.dumps({'loggedIn': not (ROOT / 'logged-out').exists()}))
     sys.exit(0)
-model = args[args.index('--model' if claude else '-m') + 1]
+model_flag = '--model' if claude or agy else '-m'
+model = args[args.index(model_flag) + 1] if model_flag in args else None
 prompt = sys.stdin.read()
+if agy:
+    agent = args[args.index('--agent') + 1]
+    profile = json.loads((Path.cwd() / '.agents/agents' / (agent + '.md')).read_text().splitlines()[1])
+    assert profile['name'] == agent and profile['mainAgent']
+    assert not any(profile[key] for key in ('subagent', 'inheritCustomizations', 'inheritMcp'))
+    assert '--disable-slash-commands' in args
+    for flag in ('--input-format', '--output-format'):
+        assert args[args.index(flag) + 1] == 'stream-json'
+    message = json.loads(prompt)
+    assert message['event'] == 'user'
+    prompt = message['message']['content']
+    connections = {server['name']: server for server in profile['mcpServers']}
+    if '--add-dir' in args:
+        repo = Path(args[args.index('--add-dir') + 1])
+        assert repo.parent == ROOT and Path.cwd() != repo
+        prefix = f'Run repository commands from {repo}.\n\n'
+        assert prompt.startswith(prefix)
+        prompt = prompt.removeprefix(prefix)
+        assert 'run_command' in profile['tools']
+    else:
+        repo = None
+        assert profile['tools'] == ['send_message']
+    if '--json-schema' in args:
+        json.loads(Path(args[args.index('--json-schema') + 1]).read_text())
+    if repo is not None:
+        os.chdir(repo)
 coordinator = '\nPROJECTS=' in prompt
 dream = '\nDREAM=' in prompt
 manager = prompt.startswith('Manager fixture')
-defaults = ['haiku', 'opus'] if claude else ['gpt-6-luna', 'gpt-6-astra']
+defaults = {'agy': [None, None], 'claude': ['haiku', 'opus'], 'codex': ['gpt-6-luna', 'gpt-6-astra']}[provider]
 models = json.loads((ROOT / 'models.json').read_text()) if (ROOT / 'models.json').exists() else defaults
 efforts = json.loads((ROOT / 'efforts.json').read_text()) if (ROOT / 'efforts.json').exists() else [None, None]
 expected_model = models[0 if coordinator or manager else 1]
@@ -47,12 +82,13 @@ elif not coordinator and (ROOT / 'project-settings.json').exists():
     project = json.loads(prompt.split('\nPROJECT=')[1].splitlines()[0])['id'] if dream else json.loads(prompt.split('\nASSIGNMENT=')[1].splitlines()[0])['project_id']
     expected_model, effort = json.loads((ROOT / 'project-settings.json').read_text())[project]
 assert model == expected_model
-if claude:
+if claude or agy:
     assert args.count('--effort') == (0 if effort is None else 1)
     if effort is not None:
         assert args[args.index('--effort') + 1] == effort
-        assert 'CLAUDE_CODE_EFFORT_LEVEL' not in os.environ
-    elif (ROOT / 'inherited-effort.json').exists():
+        if claude:
+            assert 'CLAUDE_CODE_EFFORT_LEVEL' not in os.environ
+    elif claude and (ROOT / 'inherited-effort.json').exists():
         assert os.environ.get('CLAUDE_CODE_EFFORT_LEVEL') == json.loads((ROOT / 'inherited-effort.json').read_text())
 else:
     overrides = [args[i + 1] for i, arg in enumerate(args) if arg == '-c' and args[i + 1].startswith('model_reasoning_effort=')]
@@ -72,7 +108,7 @@ if claude:
         assert '--json-schema' not in args
     else:
         json.loads(args[args.index('--json-schema') + 1])
-else:
+elif not agy:
     assert 'features.multi_agent=false' in args
     assert '--no-daemon' in args and '--ephemeral' in args
     if manager:
@@ -91,6 +127,8 @@ def event(kind, **fields):
 def finish(result):
     if claude:
         print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'structured_output': result}), flush=True)
+    elif agy:
+        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': result}}), flush=True)
     else:
         output.write_text(json.dumps(result))
         print(json.dumps({'type': 'turn.completed'}), flush=True)
@@ -105,16 +143,20 @@ signal.signal(signal.SIGTERM, stopped)
 print(json.dumps({'type': 'thread.started', 'thread_id': str(os.getpid())}), flush=True)
 if manager:
     assert Path.cwd() == ROOT / project
-    if claude:
+    if agy:
+        assert not connections and '--json-schema' not in args
+    elif claude:
         assert set(connections) == {'utility'}
     else:
         assert 'mcp_servers.appflowy.enabled=false' in args
-    event('manager_start', project=project, model=model, effort=effort)
+    event('manager_start', project=project, model=model, effort=effort, provider=provider)
     while (ROOT / ('hold-manager-' + project)).exists():
         time.sleep(0.05)
     event('manager_finish', project=project)
     if claude:
         print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Manager checked.'}))
+    elif agy:
+        finish(None)
     else:
         print(json.dumps({'type': 'turn.completed'}))
     sys.exit(0)
@@ -126,6 +168,8 @@ if coordinator:
         assert args[args.index('--tools') + 1] == ''
         assert args[args.index('--permission-mode') + 1] == 'dontAsk'
         assert '--dangerously-skip-permissions' not in args
+    elif agy:
+        assert '--dangerously-skip-permissions' not in args
     else:
         assert '--ignore-user-config' in args
         assert args[args.index('--sandbox') + 1] == 'read-only'
@@ -136,16 +180,19 @@ if coordinator:
     projects = json.loads(prompt.split('\nPROJECTS=', 1)[1].split('\nSNAPSHOT=', 1)[0])
     configured = {arg.split('=', 1)[0].split('.', 1)[1] for arg in args
                   if arg.startswith('mcp_servers.') and '={' in arg}
-    assert (set(connections) if claude else configured) == {p['mcp_server'] for p in projects if p['source'] != 'Vaultite'}
+    assert (set(connections) if claude or agy else configured) == {p['mcp_server'] for p in projects if p['source'] != 'Vaultite'}
     for project in projects:
         source = project['source']
         if source == 'Vaultite':
             assert 'vaultite_base_snapshot' in project
             continue
-        setting = (args[args.index('--allowedTools') + 1] if claude else
-                   next(arg for arg in args if arg.startswith(f"mcp_servers.{project['mcp_server']}={{")))
-        if claude:
+        if agy:
+            setting = connections[project['mcp_server']]['enabledTools']
+        elif claude:
+            setting = args[args.index('--allowedTools') + 1]
             setting = ','.join(t for t in setting.split(',') if t.startswith(f"mcp__{project['mcp_server']}__"))
+        else:
+            setting = next(arg for arg in args if arg.startswith(f"mcp_servers.{project['mcp_server']}={{"))
         if source == 'Shortcut':
             assert 'get_story' in setting and 'update_story' in setting
             assert 'list_workflows' in setting and 'get_workflow' in setting
@@ -156,13 +203,13 @@ if coordinator:
             assert source == 'AppFlowy' and 'appflowy_rows' in setting
             assert project['appflowy_board'] == dict(workspace_id='workspace',
                 database_id=project['id'], view_id='view-' + project['id'])
-            if not claude:
+            if not claude and not agy:
                 import tomllib
                 policy = tomllib.loads(setting)['mcp_servers'][project['mcp_server']]['tools']
                 assert policy['appflowy_database']['approval_mode'] == 'approve'
 
             assert 'update_story' not in setting
-    event('coordinator', model=model, snapshot=snapshot, projects=[p['id'] for p in projects])
+    event('coordinator', model=model, snapshot=snapshot, projects=[p['id'] for p in projects], provider=provider)
     if (ROOT / 'luna-fail').exists():
         sys.exit(4)
     with (ROOT / 'board.lock').open('w') as lock:
@@ -242,7 +289,11 @@ if coordinator:
 else:
     dream_project = json.loads(prompt.split('\nPROJECT=')[1].splitlines()[0]) if dream else None
     dream_source = dream_project['mcp_server'] if dream else None
-    if claude:
+    if agy:
+        assert '--dangerously-skip-permissions' in args
+        assert set(connections) == ({dream_source} if dream else set())
+        assert json.loads(args[args.index('--settings') + 1])['enableTerminalSandbox'] is False
+    elif claude:
         assert '--dangerously-skip-permissions' in args
         assert '--setting-sources' not in args
         assert set(connections) == ({'utility', dream_source} if dream else {'utility'})
@@ -280,7 +331,7 @@ else:
         instructions = json.loads(prompt.split('\nDREAM=', 1)[1].splitlines()[0])
         project = dream_project['id']
         assert Path.cwd() == ROOT / project
-        event('dream_start', project=project, name=instructions['name'], model=model)
+        event('dream_start', project=project, name=instructions['name'], model=model, provider=provider)
         while (ROOT / ('hold-dream-' + project)).exists():
             time.sleep(0.05)
         branch, base, remote = (git_config[key] for key in ('branch', 'base_branch', 'remote'))
@@ -323,7 +374,7 @@ else:
     assignment = json.loads(prompt.split('\nASSIGNMENT=', 1)[1].splitlines()[0])
     project = assignment['project_id']
     assert Path.cwd() == ROOT / project
-    event('worker_start', model=model, project=project, recovery=assignment['recovery'], git=git_config)
+    event('worker_start', model=model, project=project, recovery=assignment['recovery'], git=git_config, provider=provider)
     if (ROOT / ('block-worker-' + project)).exists():
         finish(dict(outcome='blocked', summary='Fixture blocker', tests=[], commit=None, pr_url=None))
         sys.exit(0)

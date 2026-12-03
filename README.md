@@ -1,6 +1,7 @@
 # Maistro
 
-Maistro turns stories into tested, committed code using Codex or Claude Code.
+Maistro turns stories into tested, committed code using Codex, Claude Code, or
+Antigravity CLI.
 Each project takes stories from AppFlowy, Shortcut, or Vaultite. A coordinator
 selects work and records results at the source. Projects run in parallel, with
 one active story per project.
@@ -9,10 +10,10 @@ See [How Maistro works](HOW_IT_WORKS.md) for scheduling, delivery, and recovery.
 
 ## Install and configure
 
-Requires Linux, Git, Rust 1.89+, and an authenticated Codex or Claude Code CLI with
-the selected source's MCP connection configured. Codex needs `exec --json`,
-`--output-schema`, `--ephemeral` and `--ignore-user-config`. Claude requirements
-are below. PR projects also need `gh` (GitHub CLI).
+Requires Linux, Git, Rust 1.89+, and an authenticated CLI for each provider in use.
+Configure story MCP connections for the coordinator's provider. Codex needs
+`exec --json`, `--output-schema`, `--ephemeral` and `--ignore-user-config`.
+Claude and Antigravity requirements are below. PR projects also need `gh` (GitHub CLI).
 
 ```sh
 ./install.sh
@@ -70,13 +71,16 @@ Maistro appends each file to its corresponding agent prompt.
 - [maistro-worker.md](examples/maistro-worker.md) shows how to specify local
   checks and repository conventions.
 
-### Global provider, models and effort
+### Providers, models and effort
 
-Set the provider, models and optional effort once in `[agents]` for every project:
+Set the default provider in `[agents]`. Use `coordinator_provider` to select the
+coordinator independently, and `provider` inside a project to select its worker.
+Each accepts `codex`, `claude`, or `agy`.
 
 ```toml
 [agents]
-provider = "codex" # Default; or "claude" for Claude Code
+provider = "codex" # Default worker provider and fallback for the coordinator
+coordinator_provider = "codex"
 coordinator = "gpt-6-luna" # Coordinator
 worker = "gpt-6-astra" # Implementation workers
 # Optional; omit to preserve inherited configuration/provider defaults.
@@ -85,31 +89,29 @@ worker = "gpt-6-astra" # Implementation workers
 ```
 
 Codex defaults to `gpt-6-luna` for coordination and `gpt-6-astra` for workers.
-Claude Code defaults to `haiku` and `opus`, respectively. Maistro rejects empty
-model names and known IDs from the other provider. The selected CLI checks model
-and alias availability. When switching providers, remove explicit models or
-replace them with supported ones.
+Claude Code defaults to `haiku` and `opus`, respectively. Antigravity uses the
+CLI's configured model when Maistro leaves it unset. Maistro validates model names
+against the provider for that role. The CLI checks model and alias availability.
 
-Optional `coordinator_effort` (coordinator) and `worker_effort` (all workers)
+Optional `coordinator_effort` and `worker_effort`
 accept these exact lowercase values:
 
 | Provider | Effort values | CLI override |
 | --- | --- | --- |
 | Codex | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` | `-c 'model_reasoning_effort="VALUE"'` |
 | Claude | `low`, `medium`, `high`, `xhigh`, `max` | `--effort VALUE` |
+| Antigravity | `low`, `medium`, `high`, `xhigh`, `max` | `--effort VALUE` |
 
 Maistro rejects other values, including empty strings, during validation. Claude
-must advertise `--effort` when any global or project effort setting is configured.
-Model-specific availability still depends on the selected CLI and model; these lists do not
-guarantee every model supports every level. See the
+and Antigravity must advertise `--effort` when a role using that CLI sets effort.
+Available effort levels also depend on the selected CLI and model. See the
 [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 and [Claude effort documentation](https://code.claude.com/docs/en/model-config#adjust-effort-level).
-Claude's `ultracode` mode is not an effort level supported by Maistro.
 
-Set `worker` or `worker_effort` in `[[projects]]` to override that worker setting
-for one project. Omit either field to inherit its value from `[agents]`. If
-you omit it in both places, Maistro uses the provider's default worker model or
-leaves effort to the CLI. Project effort accepts the same values as global effort.
+Set `worker` and `worker_effort` independently in `[[projects]]`. Projects using
+the default provider inherit either omitted value from `[agents]`. Projects on
+another provider start from that provider's model and effort defaults. Dreams
+follow their project's worker settings. Managers follow the coordinator provider.
 
 ```toml
 [[projects]]
@@ -118,7 +120,8 @@ repo = "/work/backend"
 appflowy_page = "Backend Stories"
 mode = "pr"
 base_branch = "main"
-worker = "gpt-6-astra"
+provider = "claude"
+worker = "sonnet"
 worker_effort = "high"
 
 [[projects]]
@@ -127,19 +130,13 @@ repo = "/work/frontend"
 appflowy_page = "Frontend Stories"
 mode = "pr"
 base_branch = "main"
-worker = "gpt-6-luna"
-worker_effort = "medium"
-# Remove worker to inherit only the global model, or remove
-# worker_effort to inherit only the global effort.
+provider = "agy" # Use the model selected in the Antigravity CLI
 ```
 
-For Claude Code, replace `[agents]` with:
+Claude Code uses these optional settings in `[agents]`.
 
 ```toml
 [agents]
-provider = "claude"
-# coordinator = "haiku"
-# worker = "opus"
 # claude = "/absolute/path/to/claude" # Defaults to claude on PATH
 # claude_mcp_config = "~/.claude.json"
 ```
@@ -166,6 +163,19 @@ configuration files.
 See the [Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
 [structured output guide](https://code.claude.com/docs/en/headless), and
 [MCP configuration guide](https://code.claude.com/docs/en/mcp).
+
+Antigravity uses `agy` on PATH. Set `agents.agy` to use a specific executable.
+Use a CLI that supports streaming JSON input and output, JSON Schema, custom
+agent profiles, and per-session `--settings`. Sign in with `agy` before starting
+Maistro. Validation checks the enabled CLI's flags and runs `agy models` to check
+access. For story connections, Maistro reads `mcpServers` in
+`~/.gemini/config/mcp_config.json`. Set `agents.agy_mcp_config` to use another file.
+See the [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/).
+
+Rust polling and coordinator passes use the coordinator provider's MCP
+configuration for every project. AppFlowy and Shortcut dreams also need the
+project's MCP connection in their worker provider's configuration. Story workers
+receive their assignments through the coordinator.
 
 ## Project modes
 
@@ -225,6 +235,7 @@ MCP entry because the poller connects directly.
 | --- | --- | --- |
 | Codex | `command`, `args`, `cwd`, `env` | `url`, `http_headers`, `env_http_headers`, `bearer_token_env_var` |
 | Claude Code | `command`, `args`, `env` | `"type": "http"`, `url`, `headers` |
+| Antigravity | `command`, `args`, `cwd`, `env` | `serverUrl` (or `url`), `headers` |
 
 Codex stdio inherits the process environment. Maistro expands `${VAR}` and
 `${VAR:-default}` in Claude MCP settings.
@@ -453,8 +464,8 @@ journalctl --user -u maistro -f
 Use `systemctl --user enable maistro` to start with the user service manager.
 Configure user lingering for operation after logout. `validate` checks local
 configuration, repository identities, configured remotes or local base branches,
-the selected CLI login and enabled projects' MCP configuration. It checks the
-private GitHub token file when an enabled project uses a named remote. It also
+the active providers' CLI logins, and enabled projects' MCP configuration. It checks
+the private GitHub token file when an enabled project uses a named remote. It also
 checks the required AppFlowy and Vaultite tools without reading boards.
 Remote authentication, board access and push permissions are checked during
 operation.
@@ -539,8 +550,8 @@ node --test tests/status_ui.test.cjs
 cargo build --release --locked
 ```
 
-UI tests use Node.js 20+ and its built-in test runner. Tests use simulated Codex
-and Claude Code agents, stdio/HTTP MCP fixtures and local Git remotes.
+UI tests use Node.js 20+ and its built-in test runner. Tests use simulated Codex,
+Claude Code, and Antigravity agents, stdio/HTTP MCP fixtures, and local Git remotes.
 
 The dashboard uses [Tabler 1.7.5](https://www.npmjs.com/package/@tabler/core/v/1.7.5).
 Cargo embeds the precompiled CSS and MIT license from `src/vendor/tabler-1.7.5`
