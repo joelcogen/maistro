@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 
 ROOT = Path(__ROOT__)
 args = sys.argv[1:]
@@ -186,29 +187,29 @@ if coordinator:
         if source == 'Vaultite':
             assert 'vaultite_base_snapshot' in project
             continue
+        server = project['mcp_server']
         if agy:
-            setting = connections[project['mcp_server']]['enabledTools']
+            tools = connections[server]['enabledTools']
         elif claude:
-            setting = args[args.index('--allowedTools') + 1]
-            setting = ','.join(t for t in setting.split(',') if t.startswith(f"mcp__{project['mcp_server']}__"))
+            prefix = f'mcp__{server}__'
+            allowed = args[args.index('--allowedTools') + 1].split(',')
+            tools = [tool.removeprefix(prefix) for tool in allowed if tool.startswith(prefix)]
         else:
-            setting = next(arg for arg in args if arg.startswith(f"mcp_servers.{project['mcp_server']}={{"))
+            setting = next(arg for arg in args if arg.startswith(f'mcp_servers.{server}={{'))
+            config = tomllib.loads(setting)['mcp_servers'][server]
+            tools = config['enabled_tools']
         if source == 'Shortcut':
-            assert 'get_story' in setting and 'update_story' in setting
-            assert 'list_workflows' in setting and 'get_workflow' in setting
-            assert 'list_workflow_states' in setting
-            assert 'list_workflow_stories' in setting and 'list_stories' in setting
-            assert 'appflowy_rows' not in setting and 'create_story_comment' in setting
+            assert {'get_story', 'update_story', 'list_workflows', 'get_workflow',
+                    'list_workflow_states', 'list_workflow_stories', 'list_stories',
+                    'create_story_comment'}.issubset(tools)
+            assert 'appflowy_rows' not in tools
         else:
-            assert source == 'AppFlowy' and 'appflowy_rows' in setting
+            assert source == 'AppFlowy' and 'appflowy_rows' in tools
             assert project['appflowy_board'] == dict(workspace_id='workspace',
                 database_id=project['id'], view_id='view-' + project['id'])
             if not claude and not agy:
-                import tomllib
-                policy = tomllib.loads(setting)['mcp_servers'][project['mcp_server']]['tools']
-                assert policy['appflowy_database']['approval_mode'] == 'approve'
-
-            assert 'update_story' not in setting
+                assert config['tools']['appflowy_database']['approval_mode'] == 'approve'
+            assert 'update_story' not in tools
     event('coordinator', model=model, snapshot=snapshot, projects=[p['id'] for p in projects], provider=provider)
     if (ROOT / 'luna-fail').exists():
         sys.exit(4)
@@ -335,37 +336,25 @@ else:
         while (ROOT / ('hold-dream-' + project)).exists():
             time.sleep(0.05)
         branch, base, remote = (git_config[key] for key in ('branch', 'base_branch', 'remote'))
-        lease = []
         if local:
             assert branch == base
             assert dream_project['remote'] is False
-            git('switch', branch)
+        elif git_config['mode'] == 'pr':
+            assert branch == 'dreams' and branch != base
         else:
-            git('fetch', remote)
-            local_branch = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}']).returncode == 0
-            remote_branch = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/remotes/{remote}/{branch}']).returncode == 0
-            branch_start = f'{remote}/{branch}' if remote_branch else f'{remote}/{base}'
-            git('switch', branch) if local_branch else git('switch', '-c', branch, branch_start)
-            if git_config['mode'] == 'pr':
-                assert branch == 'dreams' and branch != base
-                old = git('rev-parse', branch_start)
-                git('rebase', f'{remote}/{base}')
-                if remote_branch:
-                    lease = [f'--force-with-lease=refs/heads/{branch}:{old}']
-            else:
-                assert branch == base
-                git('merge', '--ff-only', branch_start)
+            assert branch == base
+        exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}']).returncode == 0
+        git('switch', branch) if exists else git('switch', '-c', branch, base)
         commit = None
         content = instructions['instructions'].strip()
         if content != 'no changes':
-            if 'after first' in content:
-                assert Path('01-first.txt').is_file()
             path = Path(instructions['name']).with_suffix('.txt')
             path.write_text(content + '\n')
             git('add', str(path))
             git('commit', '-m', f"Dream: {instructions['name']}")
             if not local:
-                git('push', *lease, remote, branch)
+                target = 'wrong-delivery' if (ROOT / f'misdeliver-dream-{project}').exists() else branch
+                git('push', remote, f'HEAD:refs/heads/{target}')
             commit = git('rev-parse', 'HEAD')
         event('dream_finish', project=project, name=instructions['name'])
         finish(dict(outcome='completed', summary='Dream checked', tests=['fixture verified dream output'], commit=commit))

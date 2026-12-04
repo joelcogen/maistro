@@ -44,13 +44,9 @@ mod transport_tests {
     use super::validate_connection;
 
     #[test]
-    fn vaultite_accepts_streamable_http_and_local_stdio() {
-        for config in [
-            "url = 'https://vaultite.example/api/mcp'",
-            "command = '/usr/bin/vau'\nargs = ['mcp']",
-        ] {
-            validate_connection(&toml::from_str(config).unwrap()).unwrap();
-        }
+    fn vaultite_accepts_streamable_http_only_without_a_command() {
+        let http = "url = 'https://vaultite.example/api/mcp'";
+        validate_connection(&toml::from_str(http).unwrap()).unwrap();
         let mixed = "url = 'https://vaultite.example/api/mcp'\ncommand = 'vau'\nargs = ['mcp']";
         assert!(validate_connection(&toml::from_str(mixed).unwrap()).is_err());
     }

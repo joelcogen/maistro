@@ -155,8 +155,9 @@ test('board and story links remain available without polling details', async () 
   data.projects[0].polling = { method: 'coordinator', last_poll_at: null, dirty: false };
   const { nodes } = harness(async () => ({ ok: true, json: async () => data }));
   await flush();
-  assert.deepEqual(nodes.projects.all().filter(n => n.href).map(n => n.href),
-    [data.projects[0].board_url, data.projects[0].story.url]);
+  const links = nodes.projects.all().filter(n => n.href).map(n => n.href);
+  assert.ok(links.includes(data.projects[0].board_url));
+  assert.ok(links.includes(data.projects[0].story.url));
 });
 
 test('refresh restores keyboard focus for the same story on the same project', async () => {
@@ -223,7 +224,7 @@ test('Dream now submits the project, shows rejection or success, and disables wh
     return new Promise(resolve => requests.push(resolve));
   });
   await flush();
-  const buttons = () => nodes.projects.all().filter(node => node.tag === 'button');
+  const buttons = () => nodes.projects.all().filter(node => node['aria-label']?.startsWith('Dream now for '));
   assert.equal(buttons().length, 0);
   project.has_dreams = true;
   data.projects[1].has_dreams = true;

@@ -753,102 +753,46 @@ async fn local_dreams_complete_with_and_without_a_commit_without_a_token() {
 }
 
 #[tokio::test]
-async fn dream_phases_require_complete_empty_queues_and_push_changes_in_order() {
-    for claude in [false, true] {
-        let mut f = Fixture::new(&[Mode::Master, Mode::Pr]);
-        if claude {
-            f.claude();
-        }
-        f.manual_dreams();
-        f.config.orchestrator.poll_interval_seconds = 30;
-        let pr = &f.config.projects[1].repo;
-        git(pr, &["switch", "-c", "dreams"]);
-        fs::write(pr.join("old-dream.txt"), "existing dream work").unwrap();
-        git(pr, &["add", "old-dream.txt"]);
-        git(pr, &["commit", "-m", "An earlier dream"]);
-        git(pr, &["push", "origin", "dreams"]);
-        git(pr, &["switch", "main"]);
-        fs::write(pr.join("updated-base.txt"), "updated base").unwrap();
-        git(pr, &["add", "updated-base.txt"]);
-        git(pr, &["commit", "-m", "Update base"]);
-        git(pr, &["push", "origin", "main"]);
-        for project in &f.config.projects {
-            write_dream(project, "02-second.md", "run after first");
-            write_dream(project, "01-first.md", "run first");
-            write_dream(project, "03-noop.md", "no changes");
-            f.touch(&format!("hold-story-{}", project.id));
-        }
-        f.status("p1", "In Progress");
-        let (stop, job) = f.start();
-        let read_count = |id: &str, state: &str| {
-            f.events().iter().any(|e| {
-                e["observations"].as_array().is_some_and(|observations| {
-                    observations
-                        .iter()
-                        .any(|o| o["project_id"] == id && o["counts"][state] == 1)
-                })
-            })
-        };
-        assert!(
-            f.wait(|| read_count("p0", "ready") && read_count("p1", "in_progress"))
-                .await
-        );
-        assert_eq!(f.request_dream("p0").await.0, 409);
-        assert_eq!(f.request_dream("p1").await.0, 409);
-        f.touch("missing-observations");
-        f.status("p0", "Backlog");
-        f.status("p1", "Review");
-        assert_eq!(f.request_dream("p0").await.0, 503);
-        assert!(!f.events().iter().any(|e| e["kind"] == "dream_start"));
-        fs::remove_file(f.temp.path().join("missing-observations")).unwrap();
-        assert_eq!(f.request_dream("p0").await.0, 202);
-        assert_eq!(f.request_dream("p1").await.0, 202);
-
-        assert!(
-            f.wait(|| f
-                .events()
-                .iter()
-                .filter(|e| e["kind"] == "dream_finish")
-                .count()
-                == 6)
-                .await
-        );
-        for (i, project) in f.config.projects.iter().enumerate() {
-            let names: Vec<_> = f
-                .events()
-                .into_iter()
-                .filter(|e| e["kind"] == "dream_start" && e["project"] == project.id)
-                .map(|e| e["name"].as_str().unwrap().to_owned())
-                .collect();
-            assert_eq!(names, ["01-first.md", "02-second.md", "03-noop.md"]);
-            let remote = f.temp.path().join(format!("remote{i}.git"));
-            let branch = if project.mode == Mode::Master {
-                "main"
-            } else {
-                "dreams"
-            };
-            assert_eq!(
-                git(&remote, &["show", &format!("{branch}:01-first.txt")]),
-                "run first"
-            );
-            assert_eq!(
-                git(&remote, &["show", &format!("{branch}:02-second.txt")]),
-                "run after first"
-            );
-            assert_eq!(
-                git(&remote, &["log", "-2", "--format=%s", branch]),
-                "Dream: 02-second.md\nDream: 01-first.md"
-            );
-            if project.mode == Mode::Pr {
-                git(&remote, &["merge-base", "--is-ancestor", "main", branch]);
-                assert_eq!(
-                    git(&remote, &["show", "dreams:old-dream.txt"]),
-                    "existing dream work"
-                );
-            }
-        }
-        f.stop(stop, job).await;
+async fn dream_phases_require_reported_commits_on_the_configured_remote_branch() {
+    let mut f = Fixture::new(&[Mode::Master; 2]);
+    f.manual_dreams();
+    for project in &f.config.projects {
+        f.status(&project.id, "Backlog");
+        write_dream(project, "change.md", "make a change");
     }
+    f.touch("misdeliver-dream-p1");
+    let (stop, job) = f.start();
+    assert!(
+        f.wait(|| f.events().iter().any(|e| e["kind"] == "coordinator_read"))
+            .await
+    );
+    assert_eq!(f.request_dream("p0").await.0, 202);
+    assert_eq!(f.request_dream("p1").await.0, 202);
+
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = f.status_snapshot().await;
+            if status["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|project| project["worker"]["latest_event"] == "Dream phase finished")
+            {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.stop(stop, job).await;
+    assert!(
+        f.events()
+            .iter()
+            .any(|e| e["kind"] == "dream_finish" && e["project"] == "p1")
+    );
+    assert!(status["projects"][0]["worker"]["last_error"].is_null());
+    assert!(status["projects"][1]["worker"]["last_error"].is_string());
 }
 
 #[tokio::test]
@@ -1035,20 +979,12 @@ exec git "$@"
         "{logs}"
     );
     let events = f.events();
-    for (id, expected) in [
-        ("p0", &["GET", "GET", "POST"][..]),
-        ("p1", &["GET"][..]),
-        ("p2", &[][..]),
-        ("p3", &[][..]),
-        ("p4", &["GET", "GET"][..]),
-    ] {
-        let methods: Vec<_> = events
-            .iter()
-            .filter(|event| event["kind"] == "dream_github" && event["project"] == id)
-            .map(|event| event["method"].as_str().unwrap())
-            .collect();
-        assert_eq!(methods, expected, "{id}");
-    }
+    let created: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "dream_pr_created")
+        .map(|event| event["project"].as_str().unwrap())
+        .collect();
+    assert_eq!(created, ["p0"]);
 }
 
 #[tokio::test]

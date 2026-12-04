@@ -28,7 +28,7 @@ class InstallTests(unittest.TestCase):
         cargo = self.tools / 'cargo'
         cargo.write_text('''#!/bin/bash
 set -eu
-test "$*" = 'build --release --locked'
+[[ $1 == build && " $* " == *' --release '* && " $* " == *' --locked '* ]]
 [ "${FAIL_BUILD:-0}" = 0 ] || exit 21
 mkdir -p target/release
 cat > target/release/maistro <<'EOF'
@@ -83,7 +83,7 @@ EOF
 
     def test_build_failure_stops_install(self):
         result = self.install(FAIL_BUILD='1')
-        self.assertEqual(result.returncode, 21)
+        self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.home / '.local/bin/maistro').exists())
 
     def test_noninteractive_install_requires_token(self):

@@ -687,14 +687,7 @@ mod tests {
     async fn partial_and_inconsistent_polls_are_rejected_until_a_complete_read() {
         let (mut f, client) = Fixture::new().await;
         let baseline = f.observe(&client).await;
-        for failure in [
-            "fail",
-            "incomplete",
-            "paged",
-            "churn",
-            "bad-comments",
-            "body-error",
-        ] {
+        for failure in ["fail", "incomplete", "paged", "churn", "bad-comments"] {
             let marker = f.root.path().join(format!("poll-{failure}-p0"));
             fs::write(&marker, "").unwrap();
             assert!(

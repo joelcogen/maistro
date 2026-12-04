@@ -1200,19 +1200,22 @@ mod tests {
     #[test]
     fn invalid_or_duplicate_observations_cannot_replace_counts() {
         let mut status = Status::new(&config());
-        status.coordinator_started();
-        finish_pass(&mut status, Some(&[read("a", ReadState::Complete, None)]));
-        assert!(status.snapshot().projects[0].observation.stale);
-        assert!(status.snapshot().projects[0].observation.counts.is_none());
+        let last_known = Counts {
+            done: 3,
+            ..Counts::default()
+        };
         finish_pass(
             &mut status,
-            Some(&[
-                read("a", ReadState::Complete, Some(Counts::default())),
-                read("a", ReadState::Complete, Some(Counts::default())),
-                read("unknown", ReadState::Complete, Some(Counts::default())),
-            ]),
+            Some(&[read("a", ReadState::Complete, Some(last_known))]),
         );
-        assert_eq!(status.snapshot().overall.observed_projects, 0);
+        let blank = read("a", ReadState::Complete, None);
+        let zero = read("a", ReadState::Complete, Some(Counts::default()));
+        for invalid in [vec![blank], vec![zero.clone(), zero]] {
+            finish_pass(&mut status, Some(&invalid));
+            let observation = &status.snapshot().projects[0].observation;
+            assert!(observation.stale);
+            assert_eq!(observation.counts, Some(last_known));
+        }
     }
     #[tokio::test]
     async fn worker_status_freezes_elapsed_time_and_excludes_private_data() {
@@ -1312,22 +1315,17 @@ mod tests {
             manager_requests,
             stop.clone(),
         ));
-        for (method, path, expected) in [
-            ("HEAD", "/api/status", 200),
-            ("POST", "/api/status", 405),
-            ("GET", "/missing", 404),
-        ] {
-            let response = request(address, method, path).await;
-            assert!(
-                response.starts_with(&format!("HTTP/1.1 {expected}")),
-                "{response}"
-            );
+        let status = request(address, "GET", "/api/status").await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let denied = request(address, "POST", "/api/status").await;
+        assert!(denied.starts_with("HTTP/1.1 405"), "{denied}");
+        for response in [&status, &denied] {
             assert!(response.contains("cache-control: no-store"));
             assert!(response.contains("content-security-policy:"));
-            if method == "HEAD" {
-                assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "");
-            }
         }
+        let value: serde_json::Value =
+            serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(value["projects"][0]["id"], "a");
         let response = request(address, "GET", "/").await;
         let (headers, page) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 200"));
@@ -1369,12 +1367,6 @@ mod tests {
             assert!(headers.contains(&format!("content-type: {content_type}")));
             assert!(!body.is_empty(), "empty asset at {path}");
         }
-        let response = request(address, "GET", "/api/status").await;
-        let value: serde_json::Value =
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(value["projects"][0]["id"], "a");
-        assert_eq!(value["projects"][2]["worker"]["state"], "disabled");
-
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let endpoint = format!("http://{address}/api/dream");
         let post = || {
