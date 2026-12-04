@@ -1,50 +1,42 @@
 Prune every test that guards no behavior.
 
-**1. Find what each test depends on**
+## Find what each test depends on
 
-Keep a test only if it depends on the intended behavior: it should change only when that behavior changes, and fail only when it regresses.
+Keep a test only if it checks intended behavior. The test should change only
+when that behavior changes and fail only when it regresses.
 
 If another test already guards the same behavior, prune the copy.
 
-Prune tests that depend on:
+### Tests for removed code
 
-**The past:** it asserts that removed code stays gone. Bringing it back would be a decision, not a regression.
-
-For example:
+These tests assert that removed code stays gone.
 
 - A feature was removed, and tests assert it's gone.
 - A module was moved, and a test asserts it's absent from its old path.
 
-**Nothing:** no change to the code can make it fail, so it has no reason of its own to change.
+### Tests that can't catch a regression
 
-For example:
-
-- It tests the browser: a `<button>` renders, or a click event fires. The browser is already tested.
+- It checks built-in browser behavior, such as a `<button>` rendering or a click
+  event firing.
 - It mocks the unit under test, then asserts what the mock returns.
 - It asserts what the type system already guarantees.
 
-**The implementation:** it changes whenever the code does, even when behavior didn't.
+### Tests tied to the implementation
 
-For example:
+These tests can fail after a refactor that preserves behavior.
 
-- The expected value is derived from the same logic as the code, so a wrong result still passes.
+- It computes the expected value with the same logic as the code under test, so
+  a wrong result can still pass.
 - It asserts private state, internal call order, or which helper was invoked.
 
-**2. Prune**
+## Prune
 
-- Delete every test that isn't anchored to intended behavior.
-- Where one also covers behavior something relies on, rewrite it against that behavior instead.
+- Delete tests that cover no intended behavior.
+- If a test also covers behavior callers rely on, rewrite it to check that
+  behavior.
 - Delete production code that only existed for the tests you removed.
 
-**What done looks like**
-
-- Every test left is anchored to intended behavior.
-- Each one would fail on a regression, and only on a regression.
-- No test asserts code that no longer exists.
-- No two tests guard the same behavior.
-- No production code exists only for tests.
-
-**Example**
+## Example
 
 ```diff
 --- a/pricing.test.ts

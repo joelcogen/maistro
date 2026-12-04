@@ -4,8 +4,8 @@ The coordinator selects Ready stories, recovers interrupted work, and records
 worker results. Polling tells it when to check each source. An idle project can
 run a [daily dream phase](#daily-dream-phases).
 
-See the README to [install and configure Maistro](README.md#install-and-configure)
-and [run the service](README.md#start-stop-and-logs).
+For setup and service commands, see [Install and configure](README.md#install-and-configure)
+and [Start, stop and logs](README.md#start-stop-and-logs).
 
 ## Project modes and delivery
 
@@ -18,7 +18,7 @@ Custom names must be valid Git branch names distinct from `base_branch`. See
 PR mode defaults to the stable branch `maistro/<project>/<story-id>`. Both modes
 use a `<source> story: <story-id>` marker in commits and PRs to recover
 interrupted work. The source is AppFlowy, Shortcut, or Vaultite. The repository,
-remote and PR target come from project configuration.
+remote, and PR target come from project configuration.
 
 PR overrides need a named remote, `gh`, a token that can create PRs, and the
 Review status. A PR override moves the story to Blocked if the project is
@@ -29,9 +29,9 @@ For local delivery, the worker checks the configured base branch for the story's
 commit marker during recovery. Maistro verifies the reported SHA is reachable
 from that local branch before recording success.
 
-PR or branch mentions in requirements keep the project default unless they
-explicitly request a different delivery mode or branch. The coordinator fixes
-the mode before assigning the story and uses the success status for that mode.
+Ask explicitly for a different delivery mode or branch. The coordinator chooses
+the delivery mode before assigning the story and records success according to
+that mode.
 
 See [story behavior and recovery](#story-behavior-and-recovery) for how Maistro
 records results and resumes work after a restart.
@@ -60,14 +60,11 @@ Completion markers let it retry without duplicating comments.
 Cancellation checks pause while the source is unavailable. A push already in
 progress can finish before Maistro detects the status change.
 
-The same rules apply if you [change the status labels](README.md#story-statuses).
-
-One global coordinator pass combines pending projects while polling and workers
-continue. It records the changes observed before it starts and handles changes
-that arrive during the pass on the next one. Worker completion, failure,
-cancellation completion, and result acknowledgement also wake coordination.
-Failed or incomplete coordination and unacknowledged results retry after the
-polling interval for that project.
+The coordinator handles pending projects in one pass while polling and workers
+continue. Changes that arrive during a pass wait for the next one. Workers
+finishing, failing, or stopping after cancellation also trigger a pass, as does
+acknowledging a result. Maistro retries failed or incomplete passes and
+unacknowledged results after the project's polling interval.
 
 Restart clears assignments and pending results from memory. Maistro uses the
 source and repository to recover work, including when it stopped after Git
@@ -103,8 +100,7 @@ network with noninteractive permissions and full filesystem access.
 Antigravity receives a prompt over streaming JSON and returns its structured
 result in the final event. Maistro gives it a temporary agent profile with
 role-specific tools and MCP connections. Workers have the checkout as an
-additional workspace. The coordinator and Rust poller use the coordinator
-provider's connections, and worker providers can differ by project.
+additional workspace.
 
 ### Custom agent prompts
 
@@ -126,11 +122,12 @@ environment variable in place.
 
 ### Coordinator and worker access
 
-Each source uses the configured MCP connection. The coordinator uses scoped
-AppFlowy or Shortcut tools for status and comment writes. For Vaultite, Rust
-supplies a Kanban snapshot for story selection and uses the configured connection
-to apply and verify updates. Rust keeps the Vaultite connection and its file
-tools outside agent invocations.
+The coordinator and Rust poller use the coordinator provider's
+[configured MCP connections](README.md#story-sources). The coordinator uses
+scoped AppFlowy or Shortcut tools to update statuses and post comments. For
+Vaultite, Rust supplies the coordinator with a snapshot for story selection and
+uses the configured connection to apply and verify updates. Rust keeps the
+Vaultite connection and its file tools outside agent invocations.
 
 ## Status page and counts
 
@@ -146,11 +143,12 @@ Project cards show the current story, board and story links, worker timing, and
 errors. Pending results stay visible until the coordinator records them in the
 source. Dashboard observations reset on restart.
 
-Counts come from coordinator reads and may lag Rust polling. Viewing the page
-reads in-memory data. Ready counts queued work; In Progress includes active and
-interrupted work. Counts use configured status labels and stay unknown until a
-complete read. Failed or partial observations retain the last complete counts and
-mark them stale. Successful reads still supply counts when writes fail.
+The dashboard shows counts from coordinator reads, which may lag Rust polling.
+Ready counts queued work. In Progress includes active and interrupted work.
+Counts use the [configured status labels](README.md#story-statuses) and stay
+unknown until a complete read. If a read fails or returns partial data, the
+dashboard keeps the last complete counts and marks them stale. Successful reads
+still supply counts when writes fail.
 
 Project counts are labeled with the coordinator pass start time. When a verified
 Ready claim is accepted, its Ready/In Progress counts are adjusted immediately
@@ -165,11 +163,10 @@ authorizes stories from fresh source reads.
 
 ## Manager runs
 
-Maistro tracks each configured project's queue independently. Recording a story
-in Review, Done, or Blocked, or observing an increase in one of those lanes,
-makes a manager run eligible. Maistro waits for a complete board read that shows
-zero Ready and In Progress stories and for the project's checkout to become idle.
-Repeated reads of the same empty queue do not start another run.
+Each project can start a manager run after Maistro records a story in Review,
+Done, or Blocked, or sees the count rise in one of those lanes. Maistro waits
+until a complete read shows no Ready or In Progress stories and the project's
+checkout is idle. Repeated reads of the same empty queue leave the manager idle.
 
 **Run manager** sends `POST /api/manager` with the project ID. It can start the
 prompt with queued stories if no coordinator pass or other work is using the
@@ -177,10 +174,10 @@ project. During a manager run, story dispatch and dreams wait for that project's
 checkout. Polling and other projects continue, and Maistro checks for new work
 when the manager finishes.
 
-The manager reads `maistro-manager.md` from the checkout for each run and uses
-the worker timeout. Missing or blank files disable runs. Read errors and manager
-output go to private daemon logs. Maistro displays failures on the dashboard
-and releases the checkout once the run finishes.
+Maistro reads the [manager prompt](README.md#manager-prompt) before each run. A
+missing or blank file disables runs. The manager uses the worker timeout. Read
+errors and manager output go to private daemon logs. Maistro displays failures
+on the dashboard and releases the checkout once the run finishes.
 
 ## Daily dream phases
 
@@ -211,10 +208,10 @@ as a story worker. A dream may use its own configured source to read the
 project's board or workflow and create Backlog stories if its instructions call
 for it. Results and blockers go to private logs.
 
-Before starting a phase, Maistro saves the local date and input manifest
-atomically in `runtime_dir/dreams/`. A restart that day skips the phase even if it
-was interrupted. Changes to dream files during a phase can make the project
-eligible the following day.
+Before starting a phase, Maistro saves the local date, filenames, and content
+hashes atomically in `runtime_dir/dreams/`. A restart that day skips the phase
+even if it was interrupted. Changes to dream files during a phase can make the
+project eligible the following day.
 
 Each dream tests and commits any repository changes. Local-only projects commit
 on their local base branch. Master projects with a named remote push to their

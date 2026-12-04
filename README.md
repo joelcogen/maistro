@@ -2,9 +2,8 @@
 
 Maistro turns stories into tested, committed code using Codex, Claude Code, or
 Antigravity CLI.
-Each project takes stories from AppFlowy, Shortcut, or Vaultite. A coordinator
-selects work and records results at the source. Projects run in parallel, with
-one active story per project.
+It reads stories from AppFlowy, Shortcut, or Vaultite and runs one story per
+project at a time. Projects can run in parallel.
 
 See [How Maistro works](HOW_IT_WORKS.md) for scheduling, delivery, and recovery.
 
@@ -12,8 +11,9 @@ See [How Maistro works](HOW_IT_WORKS.md) for scheduling, delivery, and recovery.
 
 Requires Linux, Git, Rust 1.89+, and an authenticated CLI for each provider in use.
 Configure story MCP connections for the coordinator's provider. Codex needs
-`exec --json`, `--output-schema`, `--ephemeral` and `--ignore-user-config`.
-Claude and Antigravity requirements are below. PR projects also need `gh` (GitHub CLI).
+`exec --json`, `--output-schema`, `--ephemeral`, and `--ignore-user-config`.
+See [provider setup](#providers-models-and-effort) for Claude Code and Antigravity.
+PR projects also need `gh` (GitHub CLI).
 
 ```sh
 ./install.sh
@@ -45,20 +45,26 @@ project.
 
 For remote-backed projects, create a [fine-grained GitHub personal access token](https://github.com/settings/personal-access-tokens/new)
 for the appropriate resource owner and **only the repositories Maistro manages**.
-Grant **Contents: Read and write** for pushes, **Workflows: Read and write** for
-workflow edits, and **Pull requests: Read and write** for PR mode. Set an expiration
-and obtain organization approval if required. Repository rules and the token
-owner's access apply: master mode requires direct push permission to `base_branch`;
-use PR mode when rules require PRs. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+Set an expiration and get organization approval if required. Grant these
+permissions as needed.
+
+- **Contents: Read and write** to push commits.
+- **Workflows: Read and write** to push workflow edits.
+- **Pull requests: Read and write** for PR mode.
+
+The token owner needs permission to push directly to `base_branch` in master
+mode. Use PR mode when the repository requires a PR. See
+[GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 
 Paste the token at the installer's hidden prompt. For unattended installation,
 supply `MAISTRO_GITHUB_TOKEN` through your secret manager. The installer stores it
 in `~/.config/maistro/github-token` with mode `0600` in a `0700` directory.
-Reinstalling preserves it; explicitly supplying `MAISTRO_GITHUB_TOKEN` replaces it
-atomically. Renew it before expiration by supplying a replacement, or remove the
-old file and rerun the installer. Keep tokens private and outside prompts and Git.
-For a custom location, set `agents.github_token_file` and provision that private
-file separately.
+A reinstall keeps the existing token unless you supply `MAISTRO_GITHUB_TOKEN`,
+which replaces it atomically.
+To renew it, rerun the installer with a replacement token or remove the old file
+and rerun the installer to enter one at the prompt. Keep tokens out of prompts and
+Git. To use a different file, set `agents.github_token_file` and create that
+private file yourself.
 
 ### Custom agent prompts
 
@@ -93,8 +99,8 @@ Claude Code defaults to `haiku` and `opus`, respectively. Antigravity uses the
 CLI's configured model when Maistro leaves it unset. Maistro validates model names
 against the provider for that role. The CLI checks model and alias availability.
 
-Optional `coordinator_effort` and `worker_effort`
-accept these exact lowercase values:
+`coordinator_effort` and `worker_effort` are optional. Use the lowercase values
+for the selected provider.
 
 | Provider | Effort values | CLI override |
 | --- | --- | --- |
@@ -154,11 +160,8 @@ Configure story servers with **user scope**, for example:
 claude mcp add --scope user --transport http shortcut https://mcp.shortcut.com/mcp
 ```
 
-Complete OAuth authorization in Claude before unattended use. Maistro reads only
-the top-level `mcpServers` object in `~/.claude.json`.
-`agents.claude_mcp_config` selects an alternative JSON file with the same format;
-Claude's login home stays separate. Keep credentials in their private
-configuration files.
+Complete OAuth authorization in Claude before unattended use. See
+[story sources](#story-sources) for which MCP configuration Maistro reads.
 
 See the [Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
 [structured output guide](https://code.claude.com/docs/en/headless), and
@@ -168,14 +171,7 @@ Antigravity uses `agy` on PATH. Set `agents.agy` to use a specific executable.
 Use a CLI that supports streaming JSON input and output, JSON Schema, custom
 agent profiles, and per-session `--settings`. Sign in with `agy` before starting
 Maistro. Validation checks the enabled CLI's flags and runs `agy models` to check
-access. For story connections, Maistro reads `mcpServers` in
-`~/.gemini/config/mcp_config.json`. Set `agents.agy_mcp_config` to use another file.
-See the [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/).
-
-Rust polling and coordinator passes use the coordinator provider's MCP
-configuration for every project. AppFlowy and Shortcut dreams also need the
-project's MCP connection in their worker provider's configuration. Story workers
-receive their assignments through the coordinator.
+access. See the [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/).
 
 ## Project modes
 
@@ -210,10 +206,19 @@ Choose exactly one selector per project. You can mix sources in one daemon.
 | [Shortcut](#shortcut-projects) | `shortcut_workflow`, `shortcut_workflow_id`, or `shortcut_url` | `shortcut` |
 | [Vaultite](#vaultite-projects) | `vaultite_base` | `vaultite` |
 
-Set `projects.mcp_server` to use another named entry. Configure the entry in
-`agents.codex_home/config.toml` for Codex or in the top-level `mcpServers` object
-of `agents.claude_mcp_config` for Claude Code. Use separate entries for different
-source types and dedicate each board or workflow to one project.
+Set `projects.mcp_server` to use another named entry. Configure each project's
+connection for the coordinator provider. AppFlowy and Shortcut dreams also need
+the connection in their worker provider's configuration.
+
+| Provider | Where to configure the MCP entry |
+| --- | --- |
+| Codex | `[mcp_servers]` in `config.toml` under `agents.codex_home` |
+| Claude Code | Top-level `mcpServers` in `agents.claude_mcp_config` (defaults to `~/.claude.json`) |
+| Antigravity | Top-level `mcpServers` in `agents.agy_mcp_config` (defaults to `~/.gemini/config/mcp_config.json`) |
+
+Changing `agents.claude_mcp_config` keeps Claude's login home in place.
+Use separate entries for different source types and dedicate each board,
+workflow, or Base to one project.
 
 ### AppFlowy projects
 
@@ -397,13 +402,9 @@ Review affects PR requests.
 ## Manager prompt
 
 Put a UTF-8 Markdown prompt in `maistro-manager.md` at the root of the project's
-checkout. Maistro runs it there after a story reaches Review, Done, or Blocked
-and a fresh board read shows no Ready or In Progress stories. The
-[dashboard](#dashboard) also offers **Run manager** for projects with a prompt.
-
-Maistro reads the file for each run. A missing or blank file disables manager
-runs. If you have a `manager_prompt` TOML entry, move its text into the file and
-remove the entry.
+checkout. If you have a `manager_prompt` TOML entry, move its text into the file
+and remove the entry. See [manager runs](HOW_IT_WORKS.md#manager-runs) for when
+Maistro runs it.
 
 Set either of these overrides in the existing `[[projects]]` entry:
 
@@ -413,8 +414,8 @@ Set either of these overrides in the existing `[[projects]]` entry:
 ```
 
 Omit either override to inherit the corresponding coordinator setting from
-`[agents]`. The manager uses the same provider and effort values. Keep secrets
-out of the prompt. See [manager runs](HOW_IT_WORKS.md#manager-runs) for scheduling.
+`[agents]`. The manager uses the coordinator's provider. Keep secrets out of the
+prompt.
 
 ## Dreams
 
@@ -424,16 +425,14 @@ per file. For symlinks to regular files, Maistro uses the link name for ordering
 and reads the target for instructions. Use prefixes such as `01-` and `02-` to set
 the order.
 
-Maistro checks once for scheduled dreams during the `03:00` minute in the
-daemon's local timezone. If the conditions aren't met, it waits until the next
-scheduled check. Set `orchestrator.dream_time` to change the time.
+Maistro checks during the `03:00` minute in the daemon's local timezone by default. Set
+`orchestrator.dream_time` to change the time.
 
 ```toml
 [orchestrator]
 dream_time = "03:00" # HH:MM in the daemon's local timezone
 ```
 
-To request a phase outside the schedule, use **Dream now** on the [dashboard](#dashboard).
 See [daily dream phases](HOW_IT_WORKS.md#daily-dream-phases) for eligibility and
 delivery.
 
@@ -487,12 +486,12 @@ unattended operation: `KillMode=control-group` also cleans up descendants after 
 daemon crash. After SIGKILL of a foreground daemon, check and stop surviving
 child processes before restarting.
 
-Private event/stderr logs live in `~/.local/state/maistro/logs` by default and may
-contain story, code and tool content. Use them for diagnostics and clean up old
-logs as needed. `runtime_dir` holds logs, OS locks, dream checkpoints and transient invocation files;
-it must be outside managed repositories. Normal completion deletes result/schema
-files. Crash leftovers can be removed while the service is stopped. Recovery uses
-the story source and Git repository.
+Private event and stderr logs live in `~/.local/state/maistro/logs` by default.
+They may contain story, code, and tool content. Keep `runtime_dir` outside
+managed repositories. It holds logs, OS locks, dream checkpoints, and temporary
+invocation files. Maistro deletes result and schema files when an invocation
+finishes. You can remove temporary files left by a crash while the service is
+stopped. See [story recovery](HOW_IT_WORKS.md#story-behavior-and-recovery).
 
 ## Dashboard
 
@@ -508,15 +507,14 @@ The dashboard is off by default. Once enabled, open `http://127.0.0.1:8044/`.
 The server binds to `127.0.0.1` and defaults to port `8044`. If it can't bind at
 startup, Maistro stops and reports the address and OS error.
 
-Workers show **Dreaming** while they run a dream phase. Use **Dream now** on the
-card of an enabled project with dream files to request a phase without waiting
-for the schedule. Maistro checks the board and reports whether the phase started
-or why it was rejected.
-**Dream now** also works when the dashboard is served through a private reverse proxy.
-The usual [dream conditions](HOW_IT_WORKS.md#daily-dream-phases) still apply.
+Workers show **Dreaming** during a dream phase. Use **Dream now** on an enabled
+project with dream files to request a phase outside the schedule. The dashboard
+shows whether it started or why Maistro declined the request. The button also
+works through a private reverse proxy. See
+[dream eligibility](HOW_IT_WORKS.md#daily-dream-phases).
 
-Use **Run manager** to start a configured project's manager when its checkout is
-idle. The action is available without waiting for the story queue to drain.
+Use **Run manager** on a project with a [manager prompt](#manager-prompt).
+See [manager runs](HOW_IT_WORKS.md#manager-runs) for when the action can start.
 
 See [dashboard data and counts](HOW_IT_WORKS.md#status-page-and-counts) for how
 Maistro updates the dashboard and what stale counts mean.
