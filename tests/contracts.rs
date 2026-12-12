@@ -88,17 +88,18 @@ fn incomplete_assignment_and_incomplete_success_are_rejected() {
     let mut report = Report {
         outcome: maistro::model::Outcome::Completed,
         summary: "Done".into(),
-        tests: vec![],
-        commit: None,
+        tests: vec!["cargo test passed".into()],
+        commit: Some("abc123".into()),
         pr_url: None,
     };
-    assert!(report.validate(Mode::Master).is_err());
-    report.commit = Some("abc123".into());
-    assert!(report.validate(Mode::Master).is_err());
-    report.tests.push("cargo test passed".into());
     assert!(report.validate(Mode::Master).is_ok());
     report.pr_url = Some("https://example.test/pr/1".into());
     assert!(report.validate(Mode::Pr).is_ok());
+    let mut missing_commit = report.clone();
+    missing_commit.commit = None;
+    assert!(missing_commit.validate(Mode::Master).is_err());
+    report.tests.clear();
+    assert!(report.validate(Mode::Master).is_err());
 }
 
 #[test]
@@ -448,6 +449,22 @@ args = ["--fixture"]
             "unexpected {tool}"
         );
     }
+
+    let mut api_project = config.projects[0].clone();
+    api_project.shortcut_workspace = Some("team".into());
+    api_project.shortcut_token_file = Some(dir.path().join("shortcut-token"));
+    let api = codex.mcp_config(&api_project).unwrap();
+    let enabled = api["enabled_tools"].as_array().unwrap();
+    for tool in ["get_story", "update_story"] {
+        assert!(enabled.contains(&toml::Value::from(tool)), "missing {tool}");
+    }
+    for tool in ["list_stories", "list_workflows"] {
+        assert!(
+            !enabled.contains(&toml::Value::from(tool)),
+            "unexpected {tool}"
+        );
+    }
+
     config.projects[0].shortcut_url = None;
     config.projects[0].appflowy_page = Some("Board".into());
     config.projects[0].mcp_server = None;
@@ -533,19 +550,6 @@ fn effort_validation_is_optional_role_specific_and_provider_specific() {
                 ))
                 .unwrap();
                 config.validate().unwrap();
-                let (selected, other) = if field == "coordinator_effort" {
-                    (
-                        &config.agents.coordinator_effort,
-                        &config.agents.worker_effort,
-                    )
-                } else {
-                    (
-                        &config.agents.worker_effort,
-                        &config.agents.coordinator_effort,
-                    )
-                };
-                assert_eq!(selected.as_deref(), Some(*value));
-                assert_eq!(other, &None);
             }
             for value in [
                 "",

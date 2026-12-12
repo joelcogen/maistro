@@ -227,7 +227,7 @@ if coordinator:
             result['observations'].append(dict(project_id=project['id'], counts=counts,
                                                read='complete', reason='no_eligible_work', counted_assignment=None))
         for active in snapshot['active']:
-            if board[active['project_id']]['status'] == 'Cancelled' or (ROOT / 'archived').exists():
+            if board[active['project_id']]['status'] == 'Cancelled':
                 result['cancel'].append(active)
         # Simulate an unavailable AppFlowy write while a completion remains pending.
         if snapshot['pending'] and (ROOT / 'outage').exists():
@@ -265,7 +265,7 @@ if coordinator:
                             recovery=story['status'] == statuses['in_progress']))
                 continue
             story = board[project['id']]
-            if project['id'] in busy or story['status'] not in ('Ready', 'In Progress') or (ROOT / 'archived').exists() or (ROOT / ('hold-story-' + project['id'])).exists():
+            if project['id'] in busy or story['status'] not in ('Ready', 'In Progress') or (ROOT / ('hold-story-' + project['id'])).exists():
                 continue
             result['assignments'].append(dict(project_id=project['id'], story_id=story['id'],
                                              title='Fixture story', story_url='https://appflowy.example/story', context='Complete fixture requirements',

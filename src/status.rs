@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn project_actions_follow_checkout_files() {
-        use std::{fs, os::unix::fs::symlink};
+        use std::fs;
 
         let repo = tempfile::tempdir().unwrap();
         let mut config = config();
@@ -909,27 +909,21 @@ mod tests {
 
         let dreams = repo.path().join("dreams");
         fs::create_dir(&dreams).unwrap();
-        status.refresh_project_actions(&config);
-        assert!(!status.snapshot().projects[0].has_dreams);
-
-        fs::write(dreams.join("ignored.txt"), "not a dream").unwrap();
-        fs::create_dir(dreams.join("directory.md")).unwrap();
-        let link = dreams.join("linked.md");
-        symlink("../instructions.md", &link).unwrap();
+        let dream = dreams.join("instructions.md");
         let prompt = repo.path().join("maistro-manager.md");
         fs::write(&prompt, " \n").unwrap();
         status.refresh_project_actions(&config);
         assert!(!status.snapshot().projects[0].has_dreams);
         assert!(!status.snapshot().projects[0].has_manager_prompt);
 
-        fs::write(repo.path().join("instructions.md"), "A dream").unwrap();
+        fs::write(&dream, "A dream").unwrap();
         fs::write(&prompt, "A manager prompt").unwrap();
         status.refresh_project_actions(&config);
         assert!(status.snapshot().projects[0].has_dreams);
         assert!(status.snapshot().projects[0].has_manager_prompt);
 
         status.manager_started(&config.projects[0], &config.agents);
-        fs::remove_file(link).unwrap();
+        fs::remove_file(dream).unwrap();
         fs::remove_file(prompt).unwrap();
         status.refresh_project_actions(&config);
         let snapshot = status.snapshot();

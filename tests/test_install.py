@@ -43,7 +43,7 @@ EOF
 ''')
         cargo.chmod(0o755)
         systemctl = self.tools / 'systemctl'
-        systemctl.write_text('#!/bin/sh\necho unexpected-service-operation >&2\nexit 99\n')
+        systemctl.write_text('#!/bin/sh\ntouch "${0%/*}/systemctl-called"\nexit 99\n')
         systemctl.chmod(0o755)
         self.token = 'github_pat_install_fixture'
         self.env = dict(os.environ, HOME=str(self.home), PATH=f'{self.tools}:/usr/bin:/bin',
@@ -63,7 +63,7 @@ EOF
         self.assertEqual((self.config / 'github-token').stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o700)
         self.assertNotIn(self.token, result.stdout + result.stderr)
-        self.assertNotIn('unexpected-service-operation', result.stderr)
+        self.assertFalse((self.tools / 'systemctl-called').exists())
         for permission in ('Contents', 'Workflows', 'Pull requests'):
             self.assertIn(permission + ': Read and write', result.stdout)
         self.assertEqual((self.config / 'config.toml').stat().st_mode & 0o777, 0o600)

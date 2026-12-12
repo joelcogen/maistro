@@ -94,9 +94,6 @@ test('Run manager is available for configured projects and posts only the projec
 test('renders stale observations, errors and malicious titles as text', async () => {
   const { nodes, timers } = harness(async () => ({ ok: true, json: async () => snapshot() }));
   await flush();
-  assert.equal(nodes['connection-state'].text, 'Connected');
-  assert.equal(nodes['agents-section'].hidden, false);
-  assert.equal(nodes['projects-section'].hidden, false);
   assert.match(nodes.overall.text, /Partial subtotal/);
   assert.ok(nodes.projects.text.includes(
     `Stale counts · Last successful read ${new Date(101000).toLocaleString()}`));
@@ -124,13 +121,20 @@ test('refresh failure preserves data, marks disconnected, and recovers', async (
   assert.equal(nodes['connection-state'].text, 'Connected');
   assert.match(nodes.projects.text, /Updated story/);
 });
-test('initial HTTP error leaves status sections hidden', async () => {
-  const { nodes } = harness(async () => ({ ok: false }));
+test('initial HTTP error hides status until a successful refresh', async () => {
+  let ok = false;
+  const { nodes, timers } = harness(async () => ({ ok, json: async () => snapshot() }));
   await flush();
   assert.equal(nodes['connection-state'].text, 'Disconnected');
   assert.match(nodes['connection-detail'].text, /No status received yet.*Retrying/);
   assert.equal(nodes['agents-section'].hidden, true);
   assert.equal(nodes['projects-section'].hidden, true);
+
+  ok = true;
+  await timers.shift().fn();
+  assert.equal(nodes['connection-state'].text, 'Connected');
+  assert.equal(nodes['agents-section'].hidden, false);
+  assert.equal(nodes['projects-section'].hidden, false);
 });
 
 test('links with unsafe protocols or credentials show only their label', async () => {

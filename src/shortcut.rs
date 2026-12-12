@@ -611,41 +611,53 @@ mod tests {
                 .unwrap()
                 .contains("/private/token")
         );
-        let (reads, writes) = crate::agent::source_tools(&p);
-        assert!(!reads.contains(&"list_stories") && !reads.contains(&"list_workflows"));
-        assert!(reads.contains(&"get_story") && writes.contains(&"update_story"));
     }
 
     #[tokio::test]
     async fn scoped_pagination_decodes_cursor_and_keeps_only_fields_on_continuation() {
         let f = Fixture::new().await;
+        f.board();
         let path = "workflow-states/2/stories";
         let next = format!("{}{}?cursor=a%2Bb%2Fc%3D", f.client.base, path);
         f.set(
             path,
             json!({"current_page":1,"current_items":1,"total_items":2,"total_pages":2,
-            "entities":[{"id":2}],"next_page_url":next}),
+            "entities":[story(2)],"next_page_url":next}),
         );
+        let mut second = story(2);
+        second["id"] = json!(8);
         f.set(
             &format!("{path}?cursor=a+b/c="),
             json!({"current_page":2,"current_items":1,"total_items":2,
-            "total_pages":2,"entities":[{"id":1}]}),
+            "total_pages":2,"entities":[second]}),
         );
-        let rows = f
-            .client
-            .list(path, "id", &[("filter", "exclude_archived")])
-            .await
-            .unwrap();
-        assert_eq!(rows, json!([{"id":1},{"id":2}]).as_array().unwrap().clone());
+        let board = f.client.board(&f.project()).await.unwrap();
+        let mut ids: Vec<_> = board["stories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_u64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [7, 8]);
+
         let calls = f.calls.lock().unwrap();
-        assert_eq!(calls[0].1["filter"], "exclude_archived");
-        assert_eq!(calls[1].1.len(), 2);
-        assert_eq!(calls[1].1["cursor"], "a+b/c=");
-        assert_eq!(calls[1].1["fields"], "id");
-        assert!(
-            calls
-                .iter()
-                .all(|(p, _)| p.ends_with("/workflow-states/2/stories"))
+        let endpoint = format!("/api/v4/team/{path}");
+        let initial = calls
+            .iter()
+            .find(|(path, query)| path == &endpoint && !query.contains_key("cursor"))
+            .unwrap();
+        let continuation = calls
+            .iter()
+            .find(|(path, query)| path == &endpoint && query.contains_key("cursor"))
+            .unwrap();
+        assert_eq!(initial.1["filter"], "exclude_archived");
+        assert_eq!(
+            continuation.1,
+            BTreeMap::from([
+                ("cursor".to_owned(), "a+b/c=".to_owned()),
+                ("fields".to_owned(), initial.1["fields"].clone()),
+            ])
         );
     }
 
