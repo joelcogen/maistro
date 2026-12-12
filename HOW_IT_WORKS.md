@@ -228,45 +228,52 @@ finishes. Maistro logs the PR URL or any publication error privately.
 
 ## Polling
 
+Set `orchestrator.poll_interval_seconds` to change the 30-second default.
+AppFlowy, Vaultite, and Shortcut API pollers wait that long after each attempt.
+Projects poll independently. Shortcut projects using MCP alone schedule
+coordinator reads at that interval.
+
 ### AppFlowy polling
 
-Maistro polls enabled boards over each project's MCP connection.
-`orchestrator.poll_interval_seconds` (default 30) sets the delay between completed
-poll attempts per project. After the first read and coordination pass, an idle
-board waits for a change before calling the coordinator again. Monitored changes
-include Done or Backlog story cells and Maistro's own writes.
+Maistro polls enabled boards over each project's MCP connection. After the
+first read and coordination pass, a change on an idle board wakes the
+coordinator. Changes to Done or Backlog story cells and Maistro's own writes
+also count.
 
 Cancellation usually takes up to one polling interval plus a complete board
 read and coordinator decision. Busy passes, large boards, inconsistent reads,
-failures, and timeouts can extend that delay. Pollers run independently across
-projects.
+failures, and timeouts can extend that delay.
 
 #### AppFlowy polling and consistency
 
-Boards resolve by unique view name/ID (`appflowy_page`) or view ID in an AppFlowy
-URL. Use a URL or ID for ambiguous names. Each project keeps a SHA-256 fingerprint,
-dirty generations and retry timing in memory. Poll responses are transient. After
-restart, projects begin unknown/dirty, obtain a complete observation, and run the
-coordinator to recover In Progress work or start Ready work.
+Each project keeps a SHA-256 fingerprint, change tracking, and retry timing in
+memory. After a restart, Maistro gets a complete read and runs the coordinator
+to recover In Progress work or start Ready work.
 
-The fingerprint covers board name/icon/layout/extra metadata, fields and options,
-row membership and cells for every row. After scanning cells, full Markdown
-bodies, row comments/replies (including resolved threads), and inline comments
-are read only for Ready, In Progress, Blocked, and unknown-status stories, plus
-same-board rows referenced by ID in their cells, bodies, or comments (transitively).
-This preserves requirement edits on waiting/active stories and dependency status
-changes across the board. Unresolvable status schemas and free-form dependency
-cells without known row IDs conservatively retain fuller reads. Unreferenced
-Backlog, Done, Review, and Cancelled stories wake the coordinator when they move
-to an actionable status. Edits to their bodies alone do not wake it. The
-fingerprint uses IDs for rows, fields, and comments, and keys for JSON objects.
-It preserves semantic array order and Markdown and omits MCP request metadata
-and pagination offsets. The coordinator reads external references when it
-processes a story. Edits to those references alone do not wake it.
+The fingerprint covers the board's name, icon, layout, and extra metadata, as
+well as fields, options, row membership, and every row's cells. Maistro reads
+Markdown bodies, row comments and replies (including resolved threads), and
+inline comments for two sets of rows.
 
-Before each AppFlowy coordination pass, Rust resolves the configured board using
-its MCP connection and supplies `appflowy_board` with workspace, database and view
-IDs. Resolution failures exclude that project from the pass and schedule a retry.
+- Stories in Ready, In Progress, or Blocked, and stories with an unknown status.
+- Rows on the same board referenced by ID in those stories' cells, bodies, or
+  comments. Maistro follows those references recursively.
+
+Maistro reads full context for every row if it can't identify a single `Status`
+field or finds a text dependency without a known row ID. Unreferenced Backlog,
+Done, Review, and Cancelled stories wake the coordinator when they move to an
+actionable status. Editing their bodies alone doesn't wake it. The coordinator
+reads external references when it processes a story. Edits to those references
+alone don't wake it.
+
+The fingerprint identifies rows, fields, and comments by ID and JSON objects
+by key. It preserves semantic array order and Markdown and omits MCP request
+metadata and pagination offsets.
+
+Before each AppFlowy coordination pass, Rust resolves the
+[configured board](README.md#appflowy-projects) over MCP and supplies its
+workspace, database, and view IDs in `appflowy_board`. If resolution fails,
+Maistro skips the project for that pass and schedules a retry.
 The coordinator must include the supplied workspace ID on every scoped call.
 Codex approves the compact database tool so the coordinator can run its read
 commands. The coordinator's prompt restricts schema changes because approval
@@ -327,17 +334,15 @@ Credentials are never included in prompts or dashboard data.
 
 #### Shortcut scheduling
 
-With API polling, `poll_interval_seconds` controls the delay between Rust polls.
-Worker completion and retries can also wake coordination. Failed polls retain
-the last complete fingerprint; unchanged successful polls do not erase a pending
-retry or worker-completion event. Polling remains active while workers run so
-archiving or moving a story can trigger cancellation checks.
+With API polling, worker completion and retries can also wake the coordinator.
+Failed polls keep the last complete fingerprint. Successful polls that find no
+changes preserve pending retries and worker-completion events. Polling continues
+while workers run so archiving or moving a story can trigger cancellation checks.
 
-Without API polling, the coordinator reads Shortcut through the configured MCP
-connection at each polling interval, including while idle. If the connection
-has no workflow-scoped listing, the coordinator may read the workspace and
-filter the results to the configured workflow. Both setups use the story's
-numeric public ID to identify it across restarts.
+With MCP polling, the coordinator keeps reading Shortcut while idle. If the
+connection has no workflow-scoped listing, the coordinator may read the
+workspace and filter the results to the configured workflow. Both setups use
+the story's numeric public ID to identify it across restarts.
 
 ### Vaultite polling and consistency
 

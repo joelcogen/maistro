@@ -1,19 +1,17 @@
 # Maistro
 
 Maistro turns stories into tested, committed code using Codex, Claude Code, or
-Antigravity CLI.
-It reads stories from AppFlowy, Shortcut, or Vaultite and runs one story per
-project at a time. Projects can run in parallel.
+Antigravity CLI. It reads stories from AppFlowy, Shortcut, or Vaultite and runs
+one story per project at a time. Projects can run in parallel.
 
 See [How Maistro works](HOW_IT_WORKS.md) for scheduling, delivery, and recovery.
 
 ## Install and configure
 
-Requires Linux, Git, Rust 1.89+, and an authenticated CLI for each provider in use.
-Configure story MCP connections for the coordinator's provider. Codex needs
-`exec --json`, `--output-schema`, `--ephemeral`, and `--ignore-user-config`.
-See [provider setup](#providers-models-and-effort) for Claude Code and Antigravity.
-PR projects also need `gh` (GitHub CLI).
+You need Linux, Git, Rust 1.89+, and an authenticated CLI for each provider you
+use. Check the [provider requirements](#providers-models-and-effort) and set up
+the [MCP connections](#story-sources) for your story sources. PR projects also
+need `gh` (GitHub CLI).
 
 ```sh
 ./install.sh
@@ -139,6 +137,13 @@ base_branch = "main"
 provider = "agy" # Use the model selected in the Antigravity CLI
 ```
 
+#### Codex CLI
+
+Use a Codex CLI that supports `exec` with `--json`, `--output-schema`,
+`--ephemeral`, and `--ignore-user-config`.
+
+#### Claude Code CLI
+
 Claude Code uses these optional settings in `[agents]`.
 
 ```toml
@@ -166,6 +171,8 @@ Complete OAuth authorization in Claude before unattended use. See
 See the [Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
 [structured output guide](https://code.claude.com/docs/en/headless), and
 [MCP configuration guide](https://code.claude.com/docs/en/mcp).
+
+#### Antigravity CLI
 
 Antigravity uses `agy` on PATH. Set `agents.agy` to use a specific executable.
 Use a CLI that supports streaming JSON input and output, JSON Schema, custom
@@ -222,10 +229,12 @@ workflow, or Base to one project.
 
 ### AppFlowy projects
 
-Use the board URL as `appflowy_url` or its unique name as `appflowy_page`. To
-create a board with Maistro's default states, paste the [AppFlowy board
-prompt](prompts/create-board-appflowy.md) into a chat with AppFlowy tools and
-supply the parent page when asked.
+Set `appflowy_url` to the board URL or `appflowy_page` to the view's unique name
+or ID. Use the URL or ID if the name is ambiguous.
+
+To create a board with Maistro's default states, paste the
+[AppFlowy board prompt](prompts/create-board-appflowy.md) into a chat with
+AppFlowy tools and supply the parent page when asked.
 
 #### AppFlowy MCP connection
 
@@ -425,8 +434,8 @@ per file. For symlinks to regular files, Maistro uses the link name for ordering
 and reads the target for instructions. Use prefixes such as `01-` and `02-` to set
 the order.
 
-Maistro checks during the `03:00` minute in the daemon's local timezone by default. Set
-`orchestrator.dream_time` to change the time.
+By default, Maistro checks during the `03:00` minute in the daemon's local
+timezone. Set `orchestrator.dream_time` to change that minute.
 
 ```toml
 [orchestrator]
@@ -495,7 +504,8 @@ stopped. See [story recovery](HOW_IT_WORKS.md#story-behavior-and-recovery).
 
 ## Dashboard
 
-Enable the server in `~/.config/maistro/config.toml`, then restart Maistro:
+The dashboard is off by default. Enable it in `~/.config/maistro/config.toml`,
+then restart Maistro.
 
 ```toml
 [status]
@@ -503,9 +513,9 @@ enabled = true
 port = 8044
 ```
 
-The dashboard is off by default. Once enabled, open `http://127.0.0.1:8044/`.
-The server binds to `127.0.0.1` and defaults to port `8044`. If it can't bind at
-startup, Maistro stops and reports the address and OS error.
+Open `http://127.0.0.1:8044/` with the default port. The server listens only on
+`127.0.0.1`. If it can't bind at startup, Maistro stops and reports the address
+and OS error.
 
 Workers show **Dreaming** during a dream phase. Use **Dream now** on an enabled
 project with dream files to request a phase outside the schedule. The dashboard
